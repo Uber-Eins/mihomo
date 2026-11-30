@@ -2,9 +2,11 @@ package outbound
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/fragment"
 	"github.com/metacubex/mihomo/component/loopback"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -13,11 +15,23 @@ import (
 type Direct struct {
 	*Base
 	loopBack *loopback.Detector
+	fragment *fragment.Config
+}
+
+type FragmentOptions struct {
+	Packets        string   `proxy:"packets,omitempty"`
+	Length         string   `proxy:"length,omitempty"`
+	Lengths        []string `proxy:"lengths,omitempty"`
+	Delay          string   `proxy:"delay,omitempty"`
+	Delays         []string `proxy:"delays,omitempty"`
+	MaxSplit       string   `proxy:"max-split,omitempty"`
+	MaxSplitCompat string   `proxy:"maxSplit,omitempty"`
 }
 
 type DirectOption struct {
 	BasicOption
-	Name string `proxy:"name"`
+	Name         string           `proxy:"name"`
+	FragmentOpts *FragmentOptions `proxy:"fragment-opts,omitempty"`
 }
 
 // DialContext implements C.ProxyAdapter
@@ -30,6 +44,9 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
 	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
 	if err != nil {
 		return nil, err
+	}
+	if d.fragment != nil {
+		c = d.fragment.WrapConn(c)
 	}
 	return d.loopBack.NewConn(NewConn(c, d)), nil
 }
@@ -64,7 +81,30 @@ func (d *Direct) IsL3Protocol(metadata *C.Metadata) bool {
 	return true // tell DNSDialer don't send domain to DialContext, avoid lookback to DefaultResolver
 }
 
-func NewDirectWithOption(option DirectOption) *Direct {
+func NewDirectWithOption(option DirectOption) (*Direct, error) {
+	var fragCfg *fragment.Config
+	if option.FragmentOpts != nil {
+		if option.FragmentOpts.MaxSplit != "" && option.FragmentOpts.MaxSplitCompat != "" {
+			return nil, errors.New("fragment-opts: cannot set both max-split and maxSplit")
+		}
+		maxSplit := option.FragmentOpts.MaxSplit
+		if maxSplit == "" {
+			maxSplit = option.FragmentOpts.MaxSplitCompat
+		}
+		var err error
+		fragCfg, err = fragment.NewConfig(fragment.Option{
+			Packets:  option.FragmentOpts.Packets,
+			Length:   option.FragmentOpts.Length,
+			Lengths:  option.FragmentOpts.Lengths,
+			Delay:    option.FragmentOpts.Delay,
+			Delays:   option.FragmentOpts.Delays,
+			MaxSplit: maxSplit,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("fragment-opts: %w", err)
+		}
+	}
+
 	return &Direct{
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
@@ -78,7 +118,8 @@ func NewDirectWithOption(option DirectOption) *Direct {
 			Prefer:       option.IPVersion,
 		}),
 		loopBack: loopback.NewDetector(),
-	}
+		fragment: fragCfg,
+	}, nil
 }
 
 func NewDirect() *Direct {
