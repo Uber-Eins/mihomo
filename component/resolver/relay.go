@@ -56,7 +56,7 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
 			defer cancel()
 			inData := buff[:n]
 			outBuff := buff[2:]
-			msg, err := relayDnsPacket(ctx, inData, outBuff, 0)
+			msg, err := relayDnsPacket(ctx, inData, outBuff, 0, DefaultService)
 			if err != nil {
 				return err
 			}
@@ -85,13 +85,13 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
 	return nil
 }
 
-func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) ([]byte, error) {
+func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int, service Service) ([]byte, error) {
 	msg := &D.Msg{}
 	if err := msg.Unpack(payload); err != nil {
 		return nil, err
 	}
 
-	r, err := ServeMsg(ctx, msg)
+	r, err := serveMsg(ctx, msg, service)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(msg, D.RcodeServerFailure)
@@ -121,11 +121,16 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize 
 
 // RelayDnsPacket will truncate udp message up to SafeDnsPacketSize
 func RelayDnsPacket(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
-	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize)
+	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize, DefaultService)
 }
 
 // RelayDnsMessage relays a dns message over a stream transport (e.g. DoH, RFC 8484),
 // where replies may be up to 65535 bytes, so no udp truncation is applied.
 func RelayDnsMessage(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
-	return relayDnsPacket(ctx, payload, target, 0)
+	return RelayDnsMessageWithService(ctx, payload, target, DefaultService)
+}
+
+// RelayDnsMessageWithService relays a DNS message without UDP truncation using service.
+func RelayDnsMessageWithService(ctx context.Context, payload []byte, target []byte, service Service) ([]byte, error) {
+	return relayDnsPacket(ctx, payload, target, 0, service)
 }

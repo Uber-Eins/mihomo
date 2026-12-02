@@ -393,24 +393,30 @@ func compose(middlewares []middleware, endpoint handler) handler {
 	return h
 }
 
-func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
-	var middlewares []middleware
+func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer, realIP bool) handler {
+	mode, mapping, ipv6 := mapper.mode, mapper.mapping, mapper.ipv6
+	if realIP {
+		// Real-IP clients don't route through mihomo: no fake-ip or mapping, and
+		// dns.ipv6 (which governs mihomo's own connections) is deliberately ignored.
+		mode, mapping, ipv6 = C.DNSNormal, nil, true
+	}
 
+	var middlewares []middleware
 	if mapper.useHosts {
-		middlewares = append(middlewares, withHosts(mapper.mapping))
+		middlewares = append(middlewares, withHosts(mapping))
 	}
 
 	disableMapping := false
-	if mapper.mode == C.DNSFakeIP {
+	if mode == C.DNSFakeIP {
 		middlewares = append(middlewares, withFakeIP(mapper.fakeIPSkipper, mapper.fakeIPPool, mapper.fakeIPPool6, mapper.fakeIPTTL, mapper.fakeIPHTTPSWait))
 		disableMapping = mapper.fakeIPDisableMapping
 	}
 
-	if mapper.mode != C.DNSNormal && !disableMapping {
-		middlewares = append(middlewares, withMapping(mapper.mapping))
+	if mode != C.DNSNormal && !disableMapping {
+		middlewares = append(middlewares, withMapping(mapping))
 	}
 
-	return compose(middlewares, withResolver(resolver, mapper.ipv6))
+	return compose(middlewares, withResolver(resolver, ipv6))
 }
 
 // trimAttrleaf strips underscore labels such as "_8443._https." (RFC 9460 port prefix naming).

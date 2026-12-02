@@ -249,6 +249,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) dns.Resolvers {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
 		resolver.DefaultService = nil
+		resolver.RealIPService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
@@ -297,6 +298,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) dns.Resolvers {
 	resolver.DefaultResolver = r
 	resolver.DefaultHostMapper = m
 	resolver.DefaultService = s
+	resolver.RealIPService = dns.NewRealIPService(r, m)
 	resolver.UseSystemHosts = c.UseSystemHosts
 
 	if r.ProxyResolver.Invalid() {

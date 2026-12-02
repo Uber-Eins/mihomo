@@ -115,6 +115,7 @@ type Controller struct {
 	ExternalUIURL                 string
 	ExternalUIName                string
 	ExternalDohServer             string
+	ExternalDohServerRealIP       string
 	Secret                        string
 	Cors                          Cors
 }
@@ -448,6 +449,7 @@ type RawConfig struct {
 	ExternalUIURL                 string                  `yaml:"external-ui-url" json:"external-ui-url"`
 	ExternalUIName                string                  `yaml:"external-ui-name" json:"external-ui-name"`
 	ExternalDohServer             string                  `yaml:"external-doh-server" json:"external-doh-server"`
+	ExternalDohServerRealIP       string                  `yaml:"external-doh-server-real-ip" json:"external-doh-server-real-ip"`
 	Secret                        string                  `yaml:"secret" json:"secret"`
 	Interface                     string                  `yaml:"interface-name" json:"interface-name"`
 	RoutingMark                   int                     `yaml:"routing-mark" json:"routing-mark"`
@@ -854,6 +856,7 @@ func parseController(cfg *RawConfig) (*Controller, error) {
 		ExternalControllerUnix:        cfg.ExternalControllerUnix,
 		ExternalControllerTLS:         cfg.ExternalControllerTLS,
 		ExternalDohServer:             cfg.ExternalDohServer,
+		ExternalDohServerRealIP:       cfg.ExternalDohServerRealIP,
 		Cors: Cors{
 			AllowOrigins:        cfg.ExternalControllerCors.AllowOrigins,
 			AllowPrivateNetwork: cfg.ExternalControllerCors.AllowPrivateNetwork,

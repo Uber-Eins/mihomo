@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -58,20 +59,21 @@ type Memory struct {
 }
 
 type Config struct {
-	Addr           string
-	TLSAddr        string
-	UnixAddr       string
-	PipeAddr       string
-	RoutingMark    int
-	Secret         string
-	Certificate    string
-	PrivateKey     string
-	ClientAuthType string
-	ClientAuthCert string
-	EchKey         string
-	DohServer      string
-	IsDebug        bool
-	Cors           Cors
+	Addr            string
+	TLSAddr         string
+	UnixAddr        string
+	PipeAddr        string
+	RoutingMark     int
+	Secret          string
+	Certificate     string
+	PrivateKey      string
+	ClientAuthType  string
+	ClientAuthCert  string
+	EchKey          string
+	DohServer       string
+	DohServerRealIP string
+	IsDebug         bool
+	Cors            Cors
 }
 
 type Cors struct {
@@ -102,7 +104,7 @@ func SetUIPath(path string) {
 	uiPath = C.Path.Resolve(path)
 }
 
-func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+func router(isDebug bool, secret string, dohServer, dohServerRealIP string, cors Cors) *chi.Mux {
 	r := chi.NewRouter()
 	cors.Apply(r)
 	if isDebug {
@@ -153,7 +155,15 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		})
 	}
 	if len(dohServer) > 0 && dohServer[0] == '/' {
-		r.Mount(dohServer, dohRouter())
+		r.Mount(dohServer, dohRouter(false))
+	}
+	if len(dohServerRealIP) > 0 && dohServerRealIP[0] == '/' {
+		// chi.Mount treats "/x" and "/x/" as the same path and panics on duplicates.
+		if path.Clean(dohServerRealIP) == path.Clean(dohServer) {
+			log.Warnln("external-doh-server-real-ip must differ from external-doh-server, ignored")
+		} else {
+			r.Mount(dohServerRealIP, dohRouter(true))
+		}
 	}
 
 	return r
@@ -178,7 +188,7 @@ func start(cfg *Config) {
 		log.Infoln("RESTful API listening at: %s", l.Addr().String())
 
 		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
+			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.DohServerRealIP, cfg.Cors),
 		}
 		httpServer = server
 		if err = server.Serve(l); err != nil {
@@ -239,7 +249,7 @@ func startTLS(cfg *Config) {
 			}
 		}
 		server := &http.Server{
-			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.Cors),
+			Handler: router(cfg.IsDebug, cfg.Secret, cfg.DohServer, cfg.DohServerRealIP, cfg.Cors),
 		}
 		tlsServer = server
 		if err = server.Serve(tls.NewListener(l, tlsConfig)); err != nil {
@@ -287,7 +297,7 @@ func startUnix(cfg *Config) {
 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
 
 		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
+			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.DohServerRealIP, cfg.Cors),
 		}
 		unixServer = server
 		if err = server.Serve(l); err != nil {
@@ -318,7 +328,7 @@ func startPipe(cfg *Config) {
 		log.Infoln("RESTful API pipe listening at: %s", l.Addr().String())
 
 		server := &http.Server{
-			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.Cors),
+			Handler: router(cfg.IsDebug, "", cfg.DohServer, cfg.DohServerRealIP, cfg.Cors),
 		}
 		pipeServer = server
 		if err = server.Serve(l); err != nil {

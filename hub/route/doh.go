@@ -11,12 +11,18 @@ import (
 	"github.com/metacubex/http"
 )
 
-func dohRouter() http.Handler {
-	return http.HandlerFunc(dohHandler)
+func dohRouter(realIP bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dohHandler(w, r, realIP)
+	})
 }
 
-func dohHandler(w http.ResponseWriter, r *http.Request) {
-	if resolver.DefaultResolver == nil {
+func dohHandler(w http.ResponseWriter, r *http.Request, realIP bool) {
+	service := resolver.DefaultService
+	if realIP {
+		service = resolver.RealIPService
+	}
+	if service == nil {
 		render.Status(r, http.StatusInternalServerError)
 		render.PlainText(w, r, "DNS section is disabled")
 		return
@@ -50,7 +56,7 @@ func dohHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 	defer cancel()
 
-	dnsData, err = resolver.RelayDnsMessage(ctx, dnsData, dnsData)
+	dnsData, err = resolver.RelayDnsMessageWithService(ctx, dnsData, dnsData, service)
 	if err != nil {
 		render.Status(r, http.StatusInternalServerError)
 		render.PlainText(w, r, err.Error())

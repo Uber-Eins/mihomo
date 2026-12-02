@@ -97,6 +97,9 @@ external-ui-url: "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-
 # 在RESTful API端口上开启DOH服务器
 # ！！！该URL不会验证secret， 如果开启请自行保证安全问题 ！！！
 external-doh-server: /dns-query
+# 在 RESTful API 端口上开启返回真实 IP 的 DoH 服务，同样不验证 secret，请使用不同的路径
+# 不经过 fake-ip 与 mapping，且有意忽略 dns.ipv6：AAAA 照常返回（供不经过 mihomo 的外部客户端使用）
+# external-doh-server-real-ip: /dns-query-real-ip
 
 # interface-name: en0 # 设置出口网卡
 
