@@ -6,8 +6,6 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/metacubex/mihomo/common/arc"
-	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/trie"
@@ -25,12 +23,6 @@ type dnsClient interface {
 	ResetConnection()
 }
 
-type dnsCache interface {
-	GetWithExpire(key string) (*D.Msg, time.Time, bool)
-	SetWithExpire(key string, value *D.Msg, expire time.Time)
-	Clear()
-}
-
 type result struct {
 	Msg   *D.Msg
 	Error error
@@ -39,13 +31,15 @@ type result struct {
 type Resolver struct {
 	ipv6                  bool
 	ipv6Timeout           time.Duration
-	main                  []dnsClient
-	fallback              []dnsClient
+	main                  upstreamSet
+	fallback              upstreamSet
+	fallbackRouteID       dnsRouteID
+	onlyFallbackRouteID   dnsRouteID
 	fallbackDomainFilters []C.DomainMatcher
 	fallbackIPFilters     []C.IpMatcher
 	fallbackLazyQuery     bool
 	group                 singleflight.Group[*D.Msg]
-	cache                 dnsCache
+	cache                 *responseCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
 }
@@ -153,37 +147,37 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	key := dnsCacheKey(m)
 	continueFetch := false
 	defer func() {
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			req := m.Copy() // the caller may reuse m after we return
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(ctx, req, key) // ignore result, just for putMsgToCache
 			}()
 		}
 	}()
 
-	q := m.Question[0]
-	domain := msgToDomain(m)
-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	now := time.Now()
+	msg, expireTime, hit := r.cache.getMsgFromCache(key, now)
 	if hit {
-		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
-		now := time.Now()
-		if expireTime.Before(now) {
+		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", msgToDomain(m), msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
+		if !expireTime.After(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
 			continueFetch = true
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
-			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
+			updateMsgTTL(msg, uint32(expireTime.Sub(now).Seconds()))
 		}
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	return r.exchangeWithoutCache(ctx, m, key)
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, key string) (msg *D.Msg, err error) {
 	q := m.Question[0]
 
 	retryNum := 0
@@ -192,6 +186,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		cache := false
+		route := r.route(q)
 
 		defer func() {
 			if err != nil {
@@ -202,25 +197,19 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				putMsgToCache(r.cache, q, result)
+				r.cache.putMsgToCache(key, q, result, route.id)
 			}
 		}()
 
-		isIPReq := isIPRequest(q)
-		if isIPReq {
+		if isIPRequest(q) {
 			cache = true
-			return r.ipExchange(ctx, m)
+			return r.ipExchange(ctx, m, route)
 		}
-
-		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
-			return
-		}
-		result, cache, err = batchExchange(ctx, r.main, m)
+		result, cache, err = batchExchange(ctx, route.primary, m)
 		return
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	ch := r.group.DoChan(key, fn)
 
 	var result singleflight.Result[*D.Msg]
 
@@ -236,7 +225,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+					r.group.DoChan(key, fn)
 				}
 			}()
 			return nil, ctx.Err()
@@ -245,7 +234,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+		r.group.DoChan(key, fn)
 	}
 
 	if err == nil {
@@ -258,68 +247,39 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	return
 }
 
-func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
-	if r.policy == nil {
-		return nil
-	}
-
-	domain := msgToDomain(m)
-	if domain == "" {
-		return nil
-	}
-
-	for _, policy := range r.policy {
-		if dnsClients := policy.Match(domain); len(dnsClients) > 0 {
-			return dnsClients
+func (r *Resolver) matchPolicy(domain string) upstreamSet {
+	if domain != "" {
+		for _, policy := range r.policy {
+			if upstreams := policy.Match(domain); len(upstreams.clients) > 0 {
+				return upstreams
+			}
 		}
 	}
-	return nil
+	return upstreamSet{}
 }
 
-func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
-	if r.fallback == nil || len(r.fallbackDomainFilters) == 0 {
-		return false
-	}
-
-	domain := msgToDomain(m)
-
-	if domain == "" {
-		return false
-	}
-
-	for _, df := range r.fallbackDomainFilters {
-		if df.MatchDomain(domain) {
-			return true
+func (r *Resolver) shouldOnlyQueryFallback(domain string) bool {
+	if domain != "" {
+		for _, df := range r.fallbackDomainFilters {
+			if df.MatchDomain(domain) {
+				return true
+			}
 		}
 	}
-
 	return false
 }
 
-func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
-	if matched := r.matchPolicy(m); len(matched) != 0 {
-		res := <-r.asyncExchange(ctx, matched, m)
-		return res.Msg, res.Error
-	}
+func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg, route queryRoute) (msg *D.Msg, err error) {
+	msgCh := r.asyncExchange(ctx, route.primary, m)
 
-	onlyFallback := r.shouldOnlyQueryFallback(m)
-
-	if onlyFallback {
-		res := <-r.asyncExchange(ctx, r.fallback, m)
-		return res.Msg, res.Error
-	}
-
-	msgCh := r.asyncExchange(ctx, r.main, m)
-
-	if r.fallback == nil { // directly return if no fallback servers are available
+	if len(route.fallback) == 0 {
 		res := <-msgCh
-		msg, err = res.Msg, res.Error
-		return
+		return res.Msg, res.Error
 	}
 
 	var fallbackMsg <-chan *result
 	if !r.fallbackLazyQuery {
-		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		fallbackMsg = r.asyncExchange(ctx, route.fallback, m)
 	}
 	res := <-msgCh
 	if res.Error == nil {
@@ -335,7 +295,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 	}
 
 	if fallbackMsg == nil {
-		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		fallbackMsg = r.asyncExchange(ctx, route.fallback, m)
 	}
 	res = <-fallbackMsg
 	msg, err = res.Msg, res.Error
@@ -387,21 +347,21 @@ func (r *Resolver) Invalid() bool {
 	if r == nil {
 		return false
 	}
-	return len(r.main) > 0
+	return len(r.main.clients) > 0
 }
 
 func (r *Resolver) ClearCache() {
 	if r != nil && r.cache != nil {
-		r.cache.Clear()
+		r.cache.clear()
 	}
 }
 
 func (r *Resolver) ResetConnection() {
 	if r != nil {
-		for _, c := range r.main {
+		for _, c := range r.main.clients {
 			c.ResetConnection()
 		}
-		for _, c := range r.fallback {
+		for _, c := range r.fallback.clients {
 			c.ResetConnection()
 		}
 		if dr := r.defaultResolver; dr != nil {
@@ -479,22 +439,12 @@ type Config struct {
 	FallbackIPFilter     []C.IpMatcher
 	FallbackDomainFilter []C.DomainMatcher
 	FallbackLazyQuery    bool
+	FallbackFilterID     string
 	Policy               []Policy
 	ProxyServerPolicy    []Policy
 	CacheAlgorithm       string
 	CacheMaxSize         int
-}
-
-func (config Config) newCache() dnsCache {
-	if config.CacheMaxSize == 0 {
-		config.CacheMaxSize = 4096
-	}
-	switch config.CacheAlgorithm {
-	case "arc":
-		return arc.New(arc.WithSize[string, *D.Msg](config.CacheMaxSize))
-	default:
-		return lru.New(lru.WithSize[string, *D.Msg](config.CacheMaxSize), lru.WithStale[string, *D.Msg](true))
-	}
+	CacheStaleMaxAge     *time.Duration // nil uses DefaultCacheStaleMaxAge
 }
 
 type Resolvers struct {
@@ -504,9 +454,9 @@ type Resolvers struct {
 }
 
 func (rs Resolvers) ClearCache() {
-	rs.Resolver.ClearCache()
-	rs.ProxyResolver.ClearCache()
-	rs.DirectResolver.ClearCache()
+	for _, r := range rs.cacheResolvers() {
+		r.ClearCache()
+	}
 }
 
 func (rs Resolvers) ResetConnection() {
@@ -518,14 +468,14 @@ func (rs Resolvers) ResetConnection() {
 func NewResolverFromClient(client dnsClient) *Resolver {
 	return &Resolver{
 		ipv6:  true,
-		main:  []dnsClient{client},
+		main:  upstreamSet{clients: []dnsClient{client}},
 		cache: Config{}.newCache(),
 	}
 }
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
-		main:        transform(config.Default, nil),
+		main:        newUpstreamSet(config.Default, transform(config.Default, nil)),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 	}
@@ -534,7 +484,8 @@ func NewResolver(config Config) (rs Resolvers) {
 		NameServer
 		dnsClient
 	}
-	cacheTransform := func(nameserver []NameServer) (result []dnsClient) {
+	cacheTransform := func(nameserver []NameServer) upstreamSet {
+		var result []dnsClient
 	LOOP:
 		for _, ns := range nameserver {
 			var dc dnsClient
@@ -562,11 +513,11 @@ func NewResolver(config Config) (rs Resolvers) {
 			}{NameServer: ns, dnsClient: dc})
 			result = append(result, dc)
 		}
-		return
+		return newUpstreamSet(nameserver, result)
 	}
 
 	makePolicy := func(policies []Policy) (dnsPolicies []dnsPolicy) {
-		var triePolicy *trie.DomainTrie[[]dnsClient]
+		var triePolicy *trie.DomainTrie[upstreamSet]
 		insertPolicy := func(policy dnsPolicy) {
 			if triePolicy != nil {
 				triePolicy.Optimize()
@@ -580,10 +531,10 @@ func NewResolver(config Config) (rs Resolvers) {
 
 		for _, policy := range policies {
 			if policy.Matcher != nil {
-				insertPolicy(domainMatcherPolicy{matcher: policy.Matcher, dnsClients: cacheTransform(policy.NameServers)})
+				insertPolicy(domainMatcherPolicy{matcher: policy.Matcher, upstreams: cacheTransform(policy.NameServers)})
 			} else {
 				if triePolicy == nil {
-					triePolicy = trie.New[[]dnsClient]()
+					triePolicy = trie.New[upstreamSet]()
 				}
 				if err := triePolicy.Insert(policy.Domain, cacheTransform(policy.NameServers)); err != nil {
 					log.Warnln("[DNS] skip invalid nameserver policy: %s", err)
@@ -628,6 +579,7 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	if len(config.Fallback) != 0 {
 		r.fallback = cacheTransform(config.Fallback)
+		r.setFallbackRouteIDs(config.FallbackFilterID)
 		r.fallbackIPFilters = config.FallbackIPFilter
 		r.fallbackDomainFilters = config.FallbackDomainFilter
 		r.fallbackLazyQuery = config.FallbackLazyQuery

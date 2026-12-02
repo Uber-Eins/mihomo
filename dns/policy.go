@@ -6,29 +6,29 @@ import (
 )
 
 type dnsPolicy interface {
-	Match(domain string) []dnsClient
+	Match(domain string) upstreamSet
 }
 
 type domainTriePolicy struct {
-	*trie.DomainTrie[[]dnsClient]
+	*trie.DomainTrie[upstreamSet]
 }
 
-func (p domainTriePolicy) Match(domain string) []dnsClient {
+func (p domainTriePolicy) Match(domain string) upstreamSet {
 	record := p.DomainTrie.Search(domain)
 	if record != nil {
 		return record.Data()
 	}
-	return nil
+	return upstreamSet{}
 }
 
 type domainMatcherPolicy struct {
-	matcher    C.DomainMatcher
-	dnsClients []dnsClient
+	matcher   C.DomainMatcher
+	upstreams upstreamSet
 }
 
-func (p domainMatcherPolicy) Match(domain string) []dnsClient {
+func (p domainMatcherPolicy) Match(domain string) upstreamSet {
 	if p.matcher.MatchDomain(domain) {
-		return p.dnsClients
+		return p.upstreams
 	}
-	return nil
+	return upstreamSet{}
 }

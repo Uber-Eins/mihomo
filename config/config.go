@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -161,12 +162,14 @@ type DNS struct {
 	FallbackIPFilter      []C.IpMatcher
 	FallbackDomainFilter  []C.DomainMatcher
 	FallbackLazyQuery     bool
+	FallbackFilterID      string
 	Listen                string
 	ListenRoutingMark     int
 	EnhancedMode          C.DNSMode
 	DefaultNameserver     []dns.NameServer
 	CacheAlgorithm        string
 	CacheMaxSize          int
+	CacheStaleMaxAge      time.Duration
 	FakeIPRange           netip.Prefix
 	FakeIPPool            *fakeip.Pool
 	FakeIPRange6          netip.Prefix
@@ -186,6 +189,7 @@ type DNS struct {
 type Profile struct {
 	StoreSelected      bool
 	StoreFakeIP        bool
+	StoreDNSCache      bool
 	SmartCollectorSize float64
 }
 
@@ -251,6 +255,7 @@ type RawDNS struct {
 	DefaultNameserver            []string                            `yaml:"default-nameserver" json:"default-nameserver"`
 	CacheAlgorithm               string                              `yaml:"cache-algorithm" json:"cache-algorithm"`
 	CacheMaxSize                 int                                 `yaml:"cache-max-size" json:"cache-max-size"`
+	CacheStaleMaxAge             string                              `yaml:"cache-stale-max-age" json:"cache-stale-max-age"`
 	NameServerPolicy             *orderedmap.OrderedMap[string, any] `yaml:"nameserver-policy" json:"nameserver-policy"`
 	ProxyServerNameserver        []string                            `yaml:"proxy-server-nameserver" json:"proxy-server-nameserver"`
 	ProxyServerNameserverPolicy  *orderedmap.OrderedMap[string, any] `yaml:"proxy-server-nameserver-policy" json:"proxy-server-nameserver-policy"`
@@ -373,6 +378,7 @@ type RawExperimental struct {
 type RawProfile struct {
 	StoreSelected      bool    `yaml:"store-selected" json:"store-selected"`
 	StoreFakeIP        bool    `yaml:"store-fake-ip" json:"store-fake-ip"`
+	StoreDNSCache      bool    `yaml:"store-dns-cache" json:"store-dns-cache"`
 	SmartCollectorSize float64 `yaml:"smart-collector-size" json:"smart-collector-size"`
 }
 
@@ -521,15 +527,16 @@ func DefaultRawConfig() *RawConfig {
 		GlobalUA:           "clash.meta/" + C.Version,
 		ETagSupport:        true,
 		DNS: RawDNS{
-			Enable:          false,
-			IPv6:            false,
-			UseHosts:        true,
-			UseSystemHosts:  true,
-			IPv6Timeout:     100,
-			EnhancedMode:    C.DNSMapping,
-			FakeIPRange:     "198.18.0.1/16",
-			FakeIPTTL:       1,
-			FakeIPHTTPSWait: 1000,
+			Enable:           false,
+			IPv6:             false,
+			UseHosts:         true,
+			UseSystemHosts:   true,
+			IPv6Timeout:      100,
+			CacheStaleMaxAge: dns.DefaultCacheStaleMaxAge.String(),
+			EnhancedMode:     C.DNSMapping,
+			FakeIPRange:      "198.18.0.1/16",
+			FakeIPTTL:        1,
+			FakeIPHTTPSWait:  1000,
 			FallbackFilter: RawFallbackFilter{
 				GeoIP:     true,
 				GeoIPCode: "CN",
@@ -886,6 +893,7 @@ func parseProfile(cfg *RawConfig) (*Profile, error) {
 	return &Profile{
 		StoreSelected:      cfg.Profile.StoreSelected,
 		StoreFakeIP:        cfg.Profile.StoreFakeIP,
+		StoreDNSCache:      cfg.Profile.StoreDNSCache,
 		SmartCollectorSize: cfg.Profile.SmartCollectorSize,
 	}, nil
 }
@@ -1285,9 +1293,12 @@ func parseNameServer(servers []string, respectRules bool, preferH3 bool) ([]dns.
 				err = errors.New("missing EasyTier proxy name")
 			}
 		case "dhcp":
-			addr = server[len("dhcp://"):] // some special notation cannot be parsed by url
-			dnsNetType = "dhcp"            // UDP from DHCP
-			if addr == "system" {          // Compatible with old writing "dhcp://system"
+			addr = server[len("dhcp://"):] // some interface names cannot be read from u.Host
+			if end := strings.IndexAny(addr, "?#"); end >= 0 {
+				addr = addr[:end]
+			}
+			dnsNetType = "dhcp"   // UDP from DHCP
+			if addr == "system" { // Compatible with old writing "dhcp://system"
 				dnsNetType = "system"
 				addr = ""
 			}
@@ -1458,8 +1469,18 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		EnhancedMode:      cfg.EnhancedMode,
 		CacheAlgorithm:    cfg.CacheAlgorithm,
 		CacheMaxSize:      cfg.CacheMaxSize,
+		CacheStaleMaxAge:  dns.DefaultCacheStaleMaxAge,
 	}
 	var err error
+	if cfg.CacheStaleMaxAge != "" {
+		dnsCfg.CacheStaleMaxAge, err = time.ParseDuration(cfg.CacheStaleMaxAge)
+		if err != nil {
+			return nil, fmt.Errorf("dns.cache-stale-max-age: %w", err)
+		}
+		if dnsCfg.CacheStaleMaxAge < 0 {
+			return nil, errors.New("dns.cache-stale-max-age cannot be negative")
+		}
+	}
 	if dnsCfg.NameServer, err = parseNameServer(cfg.NameServer, cfg.RespectRules, cfg.PreferH3); err != nil {
 		return nil, err
 	}
@@ -1595,6 +1616,11 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 	}
 
 	if len(cfg.Fallback) != 0 {
+		filter, err := json.Marshal(cfg.FallbackFilter)
+		if err != nil {
+			return nil, err
+		}
+		dnsCfg.FallbackFilterID = string(filter)
 		if cfg.FallbackFilter.GeoIP {
 			matcher, err := RC.NewGEOIP(cfg.FallbackFilter.GeoIPCode, "dns.fallback-filter.geoip", false, true)
 			if err != nil {

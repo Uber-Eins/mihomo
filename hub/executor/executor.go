@@ -104,7 +104,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	previousDNS, _ := resolver.DefaultResolver.(dns.Resolvers)
+	currentDNS := updateDNS(cfg.DNS, cfg.General.IPv6)
+	seedDNSCache(currentDNS, previousDNS, cfg.Profile.StoreDNSCache)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
@@ -117,6 +119,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
+	revalidateDNSCache(currentDNS)
 	tunnel.RefreshProtocolDetection()
 	runtime.GC()
 	tunnel.OnRunning()
@@ -241,7 +244,7 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func updateDNS(c *config.DNS, generalIPv6 bool) dns.Resolvers {
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil
@@ -249,7 +252,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
 		dns.ReCreateServer("", nil, nil)
-		return
+		return dns.Resolvers{}
 	}
 
 	ipv6 := c.IPv6 && generalIPv6
@@ -261,6 +264,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		FallbackIPFilter:     c.FallbackIPFilter,
 		FallbackDomainFilter: c.FallbackDomainFilter,
 		FallbackLazyQuery:    c.FallbackLazyQuery,
+		FallbackFilterID:     c.FallbackFilterID,
 		Default:              c.DefaultNameserver,
 		Policy:               c.NameServerPolicy,
 		ProxyServer:          c.ProxyServerNameserver,
@@ -269,6 +273,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		DirectFollowPolicy:   c.DirectFollowPolicy,
 		CacheAlgorithm:       c.CacheAlgorithm,
 		CacheMaxSize:         c.CacheMaxSize,
+		CacheStaleMaxAge:     &c.CacheStaleMaxAge,
 	})
 	m := dns.NewEnhancer(dns.EnhancerConfig{
 		IPv6:                 ipv6,
@@ -309,6 +314,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
 	dns.ReCreateServer(c.Listen, lc, s)
+	return r
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
@@ -557,6 +563,7 @@ func Shutdown() {
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
+	checkpointDNSCache()
 
 	closeSmart()
 

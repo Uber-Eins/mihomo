@@ -69,6 +69,6 @@ func init() {
 	r := NewResolver(Config{})
 	c := newSystemClient()
 	c.defaultNS = transform([]NameServer{{Addr: "114.114.114.114:53"}, {Addr: "8.8.8.8:53"}}, nil)
-	r.main = []dnsClient{c}
+	r.main = newUpstreamSet([]NameServer{{Net: "system"}}, []dnsClient{c})
 	resolver.SystemResolver = r
 }

@@ -3,6 +3,7 @@ package route
 import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/hub/executor"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
@@ -70,6 +71,10 @@ func flushSmartConfigCache(w http.ResponseWriter, r *http.Request) {
 }
 
 func flushDnsCache(w http.ResponseWriter, r *http.Request) {
-	resolver.ClearCache()
+	if err := executor.FlushDNSCache(); err != nil {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
 	render.NoContent(w, r)
 }

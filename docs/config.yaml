@@ -129,6 +129,8 @@ profile: # 存储 select 选择记录
 
   # 持久化 fake-ip
   store-fake-ip: true
+  # 持久化 DNS 缓存（每 5 分钟及正常退出时保存）
+  store-dns-cache: false
 
 # Tun 配置
 tun:
@@ -254,6 +256,9 @@ tunnels: # one line config
 # DNS 配置
 dns:
   cache-algorithm: arc
+  # 过期缓存最多继续返回多久（同时在后台刷新），"0" 为关闭
+  # 上游配置变化时会自动失效对应缓存，但不追踪 respect-rules 或策略组切换导致的出口变化
+  cache-stale-max-age: 12h
   enable: false # 关闭将使用系统 DNS
   prefer-h3: false # 是否开启 DoH 支持 HTTP/3，将并发尝试
   listen: 0.0.0.0:53 # 开启 DNS 服务器监听
