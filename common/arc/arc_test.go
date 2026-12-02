@@ -1,7 +1,9 @@
 package arc
 
 import (
+	"reflect"
 	"testing"
+	"time"
 )
 
 func TestInsertion(t *testing.T) {
@@ -61,6 +63,34 @@ func TestInsertion(t *testing.T) {
 	cache.Set(k4, v1)
 	if got, want := cache.Len(), 3; got != want {
 		t.Errorf("insertion of key out of size: cache.Len(): got %d want %d", cache.Len(), want)
+	}
+}
+
+func TestRangeWithExpireAfterDelete(t *testing.T) {
+	cache := New[string, int](WithSize[string, int](2))
+	expire := time.Unix(100, 0)
+	cache.SetWithExpire("frequent", 1, expire)
+	cache.Get("frequent")
+	cache.SetWithExpire("ghost", 2, expire)
+	cache.SetWithExpire("recent", 3, expire)
+	cache.Get("ghost") // A cache miss must not promote the ghost into the live lists.
+
+	var keys []string
+	cache.RangeWithExpire(func(key string, _ int, got time.Time) {
+		keys = append(keys, key)
+		if !got.Equal(expire) {
+			t.Errorf("entry %q has expiration %v, want %v", key, got, expire)
+		}
+	})
+	if want := []string{"recent", "frequent"}; !reflect.DeepEqual(keys, want) {
+		t.Fatalf("live entries %v, want %v", keys, want)
+	}
+
+	cache.Delete("recent")
+	cache.Delete("frequent")
+	cache.SetWithExpire("ghost", 4, expire)
+	if got, ok := cache.Get("ghost"); got != 4 || !ok || cache.Len() != 1 {
+		t.Fatalf("reinserting a ghost after deletion: Get = (%d, %v), Len = %d", got, ok, cache.Len())
 	}
 }
 

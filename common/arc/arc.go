@@ -112,11 +112,11 @@ func (a *ARC[K, V]) Get(key K) (value V, ok bool) {
 
 func (a *ARC[K, V]) get(key K) (e *entry[K, V], ok bool) {
 	ent, ok := a.cache[key]
-	if !ok {
-		return ent, false
+	if !ok || ent.ghost {
+		return nil, false
 	}
 	a.req(ent)
-	return ent, !ent.ghost
+	return ent, true
 }
 
 // GetWithExpire returns any representation of a cached response,
@@ -133,6 +133,30 @@ func (a *ARC[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 	}
 
 	return ent.value, time.Unix(ent.expires, 0), true
+}
+
+// Delete removes the value and any eviction history associated with a key.
+func (a *ARC[K, V]) Delete(key K) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	if ent, ok := a.cache[key]; ok {
+		a.delete(ent)
+	}
+}
+
+// RangeWithExpire visits live entries from least to most recent within each list,
+// first the recent list and then the frequent list. The callback must not call back into the cache.
+func (a *ARC[K, V]) RangeWithExpire(f func(key K, value V, expires time.Time)) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	for _, ll := range []*list.List[*entry[K, V]]{a.t1, a.t2} {
+		for el := ll.Back(); el != nil; el = el.Prev() {
+			e := el.Value
+			f(e.key, e.value, time.Unix(e.expires, 0))
+		}
+	}
 }
 
 // Len determines the number of currently cached entries.
@@ -204,14 +228,24 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 }
 
 func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
-	lru := list.Back()
-	list.Remove(lru)
-	a.len--
-	delete(a.cache, lru.Value.key)
+	if lru := list.Back(); lru != nil {
+		a.delete(lru.Value)
+	}
+}
+
+func (a *ARC[K, V]) delete(ent *entry[K, V]) {
+	ent.detach()
+	if !ent.ghost {
+		a.len--
+	}
+	delete(a.cache, ent.key)
 }
 
 func (a *ARC[K, V]) replace(ent *entry[K, V]) {
-	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
+	if a.t1.Len()+a.t2.Len() < a.c {
+		return // Deletion can leave room for a new entry even when ghost lists are full.
+	}
+	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p) || a.t2.Len() == 0) {
 		lru := a.t1.Back().Value
 		lru.value = lo.Empty[V]()
 		lru.ghost = true
