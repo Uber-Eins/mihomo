@@ -123,3 +123,9 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize 
 func RelayDnsPacket(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
 	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize)
 }
+
+// RelayDnsMessage relays a dns message over a stream transport (e.g. DoH, RFC 8484),
+// where replies may be up to 65535 bytes, so no udp truncation is applied.
+func RelayDnsMessage(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
+	return relayDnsPacket(ctx, payload, target, 0)
+}

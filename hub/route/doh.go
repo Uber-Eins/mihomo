@@ -50,7 +50,7 @@ func dohHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 	defer cancel()
 
-	dnsData, err = resolver.RelayDnsPacket(ctx, dnsData, dnsData)
+	dnsData, err = resolver.RelayDnsMessage(ctx, dnsData, dnsData)
 	if err != nil {
 		render.Status(r, http.StatusInternalServerError)
 		render.PlainText(w, r, err.Error())
