@@ -85,7 +85,7 @@ const (
 var (
 	flushQueueOnce      atomic.Bool
 	smartInitOnce       sync.Once
-	errSmartDialTimeout = errors.New("smart dial batch deadline exceeded")
+	errSmartDialTimeout = errors.New("smart dial timed out")
 )
 
 type SmartOption struct {
@@ -264,7 +264,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				break
 			}
 
-			ctxDial, cancel := context.WithTimeoutCause(ctx, timeout, errSmartDialTimeout)
+			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
 			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
 			cancel()
@@ -312,11 +312,11 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 		for a := 0; a < attempts; a++ {
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
-			ctxDial, cancel := context.WithTimeoutCause(ctx, timeout, errSmartDialTimeout)
+			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
 			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
 			connectTime := time.Since(start).Milliseconds()
-			failure := smartDialFailure(ctxDial, err)
+			failure := smartDialFailure(ctxDial, err, connectTime)
 			cancel()
 
 			if err != nil {
@@ -396,7 +396,7 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 			errs = append(errs, res.error)
 
 		case <-ctx.Done():
-			// Let the parent's cause reach the child before cancel runs.
+			// let the parent's deadline reach the child before the deferred cancel runs
 			<-childCtx.Done()
 			drainRemaining(n - received)
 			return nil, nil, 0, ctx.Err()
@@ -418,7 +418,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
 		}
-		if failure := smartDialFailure(ctx, err); failure != nil {
+		if failure := smartDialFailure(ctx, err, connectTime); failure != nil {
 			// metadata may be re-written by a later retry's selectProxies.
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, failure)
 		}
@@ -428,18 +428,25 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 	return c, connectTime, nil
 }
 
-func smartDialFailure(ctx context.Context, err error) error {
+// smartDialFailure returns the error to charge to the node, or nil. A cancel is a lost race or
+// an aborted connection. A deadline, ours or the tunnel's (a later one is dropped by the context
+// package), is a timeout only when the node had at least the floor to connect.
+func smartDialFailure(ctx context.Context, err error, connectTime int64) error {
 	if err == nil {
 		return nil
 	}
-	cause := context.Cause(ctx)
-	if cause == errSmartDialTimeout {
-		return cause
+	switch ctx.Err() {
+	case nil:
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
+	case context.DeadlineExceeded:
+		if time.Duration(connectTime)*time.Millisecond >= minSmartDialTimeout {
+			return errSmartDialTimeout
+		}
 	}
-	if cause != nil || errors.Is(err, context.Canceled) {
-		return nil
-	}
-	return err
+	return nil
 }
 
 // dialTimeout bounds the history-based deadline by the floor and the default timeout.
@@ -613,11 +620,13 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 				finishDial()
 				return
 			}
-			if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) ||
-				errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
+			// no deadline is set before the first write, so a timeout here is the handshake's
+			if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+			if !keepPin {
+				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+			}
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		})
 	}

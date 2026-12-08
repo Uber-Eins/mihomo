@@ -21,45 +21,37 @@ func TestSmartDialTimeout(t *testing.T) {
 func TestSmartDialFailure(t *testing.T) {
 	ctx := context.Background()
 	dialErr := errors.New("dial failed")
-	require.Equal(t, dialErr, smartDialFailure(ctx, dialErr))
-	require.NoError(t, smartDialFailure(ctx, context.Canceled))
+	require.Equal(t, dialErr, smartDialFailure(ctx, dialErr, 10))
+	require.NoError(t, smartDialFailure(ctx, context.Canceled, 10))
+	require.NoError(t, smartDialFailure(ctx, nil, 10))
 
-	t.Run("batch deadline propagates to racing dial", func(t *testing.T) {
-		batchCtx, cancel := context.WithTimeoutCause(ctx, time.Millisecond, errSmartDialTimeout)
+	floor := minSmartDialTimeout.Milliseconds()
+
+	t.Run("tunnel deadline before ours still counts", func(t *testing.T) {
+		parentCtx, cancelParent := context.WithTimeout(ctx, time.Millisecond)
+		defer cancelParent()
+		dialCtx, cancel := context.WithTimeout(parentCtx, time.Hour)
 		defer cancel()
-		childCtx, cancelChild := context.WithCancel(batchCtx)
+		childCtx, cancelChild := context.WithCancel(dialCtx)
 		defer cancelChild()
 		<-childCtx.Done()
-		require.ErrorIs(t, childCtx.Err(), context.DeadlineExceeded)
-		require.Equal(t, errSmartDialTimeout, context.Cause(childCtx))
-		require.Equal(t, errSmartDialTimeout, smartDialFailure(childCtx, context.Canceled))
-		require.NoError(t, smartDialFailure(childCtx, nil))
+		require.Equal(t, errSmartDialTimeout, smartDialFailure(childCtx, dialErr, floor))
+		require.NoError(t, smartDialFailure(childCtx, dialErr, floor-1))
 	})
 
 	t.Run("winner cancels racing dial", func(t *testing.T) {
-		batchCtx, cancel := context.WithTimeoutCause(ctx, time.Hour, errSmartDialTimeout)
+		dialCtx, cancel := context.WithTimeout(ctx, time.Hour)
 		defer cancel()
-		childCtx, cancelChild := context.WithCancel(batchCtx)
+		childCtx, cancelChild := context.WithCancel(dialCtx)
 		cancelChild()
-		require.Equal(t, context.Canceled, context.Cause(childCtx))
-		require.NoError(t, smartDialFailure(childCtx, dialErr))
+		require.NoError(t, smartDialFailure(childCtx, dialErr, floor))
 	})
 
-	t.Run("parent deadline is not a batch timeout", func(t *testing.T) {
-		parentCtx, cancelParent := context.WithTimeout(ctx, -time.Second)
-		defer cancelParent()
-		batchCtx, cancel := context.WithTimeoutCause(parentCtx, time.Hour, errSmartDialTimeout)
-		defer cancel()
-		require.Equal(t, context.DeadlineExceeded, context.Cause(batchCtx))
-		require.NoError(t, smartDialFailure(batchCtx, dialErr))
-	})
-
-	t.Run("parent cancellation is not a batch timeout", func(t *testing.T) {
+	t.Run("parent cancellation is not a timeout", func(t *testing.T) {
 		parentCtx, cancelParent := context.WithCancel(ctx)
-		batchCtx, cancel := context.WithTimeoutCause(parentCtx, time.Hour, errSmartDialTimeout)
+		dialCtx, cancel := context.WithTimeout(parentCtx, time.Hour)
 		defer cancel()
 		cancelParent()
-		require.Equal(t, context.Canceled, context.Cause(batchCtx))
-		require.NoError(t, smartDialFailure(batchCtx, dialErr))
+		require.NoError(t, smartDialFailure(dialCtx, dialErr, floor))
 	})
 }
