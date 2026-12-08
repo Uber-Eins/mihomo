@@ -59,6 +59,7 @@ const (
 	deterministicDialPrefix = 3
 	parallelDials           = 5
 	connectThreshold        = 5.0
+	minSmartDialTimeout     = 2 * time.Second
 
 	floodWindow    = 2 * time.Second
 	floodThreshold = 50
@@ -82,8 +83,9 @@ const (
 )
 
 var (
-	flushQueueOnce atomic.Bool
-	smartInitOnce  sync.Once
+	flushQueueOnce      atomic.Bool
+	smartInitOnce       sync.Once
+	errSmartDialTimeout = errors.New("smart dial batch deadline exceeded")
 )
 
 type SmartOption struct {
@@ -262,7 +264,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				break
 			}
 
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
+			ctxDial, cancel := context.WithTimeoutCause(ctx, timeout, errSmartDialTimeout)
 			start := time.Now()
 			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
 			cancel()
@@ -273,11 +275,7 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				}
 				finalErr = err
 			} else {
-				if !keepPin {
-					s.adoptUnwrapWinner(metadata, p)
-				}
-				s.onDialSuccess()
-				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
+				return s.WrapConnWithMetric(c, p, metadata, connectTime, keepPin), nil
 			}
 		}
 
@@ -314,18 +312,21 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 		for a := 0; a < attempts; a++ {
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
+			ctxDial, cancel := context.WithTimeoutCause(ctx, timeout, errSmartDialTimeout)
 			start := time.Now()
 			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
-			cancel()
 			connectTime := time.Since(start).Milliseconds()
+			failure := smartDialFailure(ctxDial, err)
+			cancel()
 
 			if err != nil {
 				if tunnel.ShouldStopRetry(err) {
 					return nil, err
 				}
 				finalErr = err
-				go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+				if failure != nil {
+					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, failure)
+				}
 				continue
 			}
 
@@ -395,6 +396,8 @@ func (s *Smart) ParallelDialContext(ctx context.Context, proxies []C.Proxy, meta
 			errs = append(errs, res.error)
 
 		case <-ctx.Done():
+			// Let the parent's cause reach the child before cancel runs.
+			<-childCtx.Done()
 			drainRemaining(n - received)
 			return nil, nil, 0, ctx.Err()
 		}
@@ -415,9 +418,9 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		if tunnel.ShouldStopRetry(err) {
 			return nil, connectTime, err
 		}
-		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+		if failure := smartDialFailure(ctx, err); failure != nil {
 			// metadata may be re-written by a later retry's selectProxies.
-			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, failure)
 		}
 		return nil, connectTime, err
 	}
@@ -425,14 +428,33 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 	return c, connectTime, nil
 }
 
-// dialTimeout converts the remembered connect time into a deadline: a node that was slow
-// before fails fast instead of holding the whole batch until the default timeout.
+func smartDialFailure(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	cause := context.Cause(ctx)
+	if cause == errSmartDialTimeout {
+		return cause
+	}
+	if cause != nil || errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// dialTimeout bounds the history-based deadline by the floor and the default timeout.
 func (s *Smart) dialTimeout(metadata *C.Metadata, proxy C.Proxy, max time.Duration) time.Duration {
-	historyConnectTime := s.getHistoryConnectStats(metadata, proxy)
+	return smartDialTimeout(s.getHistoryConnectStats(metadata, proxy), max)
+}
+
+func smartDialTimeout(historyConnectTime int64, max time.Duration) time.Duration {
 	if historyConnectTime <= 0 {
 		return max
 	}
 	timeout := time.Duration(float64(historyConnectTime)*connectThreshold) * time.Millisecond
+	if timeout < minSmartDialTimeout {
+		timeout = minSmartDialTimeout
+	}
 	if timeout > max {
 		return max
 	}
@@ -546,7 +568,18 @@ func (s *Smart) SupportUDP() bool {
 	return !s.disableUDP
 }
 
-func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64) C.Conn {
+func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, keepPin bool) C.Conn {
+	finishDial := func() {
+		if !keepPin {
+			s.adoptUnwrapWinner(metadata, proxy)
+		}
+		s.onDialSuccess()
+	}
+	needHandshake := N.NeedHandshake(c)
+	if !needHandshake {
+		finishDial()
+	}
+
 	s.exitWatch.EnsureLoaded(proxy.Name())
 	if region, asn := s.exitWatch.Label(metadata.WildcardTarget, proxy.Name()); region != "" || asn != "" {
 		metadata.ExitGeoIP = region
@@ -563,7 +596,6 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 	var observedReadErr atomic.TypedValue[error]
 	var observedWriteErr atomic.TypedValue[error]
 
-	needHandshake := N.NeedHandshake(c)
 	// a raw relay must keep its splice fast path: the copy engine peels wrappers
 	// down to the socket, so the observer would disable it; skip those chains
 	stop := N.UnwrapWriter(c)
@@ -573,8 +605,21 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 		}
 	}
 
+	handshakePending := atomic.NewBool(needHandshake)
 	if needHandshake {
-		c = callback.NewFirstWriteCallBackConn(c, nil)
+		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+			if err == nil {
+				handshakePending.Store(false)
+				finishDial()
+				return
+			}
+			if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) ||
+				errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrDeadlineExceeded) {
+				return
+			}
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+		})
 	}
 
 	c = callback.NewFirstReadCallBackConn(c, func(err error) {
@@ -585,7 +630,7 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 	})
 
 	return s.registerClosureMetricsCallback(
-		c, proxy, metadata, connectTime,
+		c, proxy, metadata, connectTime, &handshakePending,
 		&firstReadLatency, &firstReadErr,
 		&observedReadErr, &observedWriteErr,
 	)
@@ -1663,8 +1708,12 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, ModelPredicted, lossRate, cumulLossRate)
 }
 
-func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
+func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, handshakePending *atomic.Bool, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], observedReadErr *atomic.TypedValue[error], observedWriteErr *atomic.TypedValue[error]) C.Conn {
 	return callback.NewCloseCallbackConn(c, func() {
+		// The first-write callback handles failed handshakes even if a tracker exists.
+		if handshakePending.Load() {
+			return
+		}
 		tracker := statistic.DefaultManager.Get(metadata.UUID)
 		if tracker != nil {
 			info := tracker.Info()
@@ -1690,14 +1739,10 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 			}
 
 			var closeErr error
-			if readErr != nil {
-				if readErr == io.EOF {
-					if writeErr != nil && writeErr != io.EOF {
-						closeErr = writeErr
-					}
-				} else {
-					closeErr = readErr
-				}
+			if readErr != nil && readErr != io.EOF {
+				closeErr = readErr
+			} else if writeErr != nil && writeErr != io.EOF {
+				closeErr = writeErr
 			}
 
 			// a connection the group closed on purpose is not a transfer failure
@@ -2067,8 +2112,8 @@ func (s *Smart) ruleExcluded(target, node string) bool {
 	return failNodes[node] != 0
 }
 
-// closeSameConnection closes the other connections of the target so it keeps a single exit:
-// force drops them all because the node was dropped, otherwise only the ones on another node.
+// closeSameConnection closes the group's other connections of the target on the same network:
+// force drops the ones on the named (degraded) node, otherwise the ones on any other node.
 func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target string, force bool) {
 	statistic.DefaultManager.RangeSmartTarget(target, func(id string) bool {
 		if id == metadata.UUID {
@@ -2078,13 +2123,17 @@ func (s *Smart) closeSameConnection(metadata *C.Metadata, proxyName, target stri
 		if tracker == nil {
 			return true
 		}
-		if !lo.Contains(tracker.Chains(), s.Name()) {
+		trackedMetadata := tracker.Info().Metadata
+		chains := tracker.Chains()
+		if trackedMetadata.NetWork != metadata.NetWork || !lo.Contains(chains, s.Name()) {
 			return true
 		}
 		if force {
-			tracker.Info().Metadata.SmartBlock = "degraded"
-			_ = tracker.Close()
-		} else if proxyName != "" && !lo.Contains(tracker.Chains(), proxyName) {
+			if lo.Contains(chains, proxyName) {
+				trackedMetadata.SmartBlock = "degraded"
+				_ = tracker.Close()
+			}
+		} else if proxyName != "" && !lo.Contains(chains, proxyName) {
 			_ = tracker.Close()
 		}
 		return true
