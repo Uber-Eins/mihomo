@@ -12,7 +12,7 @@ buildGoModule {
 
   # Maintained by scripts/update-nix-vendorhash.sh (run by CI on Go/Nix changes);
   # never replace with vendorHash=null.
-  vendorHash = "sha256-zvHuyl4NWeZNZhkRxRKTNNCFkVQit02i5B44H66caN8=";
+  vendorHash = "sha256-0BWG3YiLOHpEv3LjbxiM9xzNPdZSHGta1Yn7/JfgXAU=";
   subPackages = [ "." ];
 
   env = {
