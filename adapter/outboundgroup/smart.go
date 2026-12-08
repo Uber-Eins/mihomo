@@ -264,8 +264,9 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				break
 			}
 
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
+			// start before the timer so a fired deadline always measures at least the timeout
 			start := time.Now()
+			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
 			cancel()
 
@@ -312,8 +313,8 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 		for a := 0; a < attempts; a++ {
 			timeout := s.dialTimeout(metadata, proxy, C.DefaultUDPTimeout)
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			start := time.Now()
+			ctxDial, cancel := context.WithTimeout(ctx, timeout)
 			pc, err = proxy.ListenPacketContext(ctxDial, metadata)
 			connectTime := time.Since(start).Milliseconds()
 			failure := smartDialFailure(ctxDial, err, connectTime)
