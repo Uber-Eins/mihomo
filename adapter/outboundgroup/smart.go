@@ -280,7 +280,10 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			}
 		}
 
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		// a soft skip only tried fallbacks, their failure says nothing about the pinned node
+		if !keepPin {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		}
 
 		s.groupDialFailed(proxies, finalErr)
 
@@ -343,7 +346,9 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 		}
 	}
 
-	s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	if !keepPin {
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+	}
 
 	s.groupDialFailed(proxies, finalErr)
 
@@ -1692,7 +1697,11 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		if !isUDP {
 			s.closeSameConnection(metadata, proxyName, target, true)
 		}
-		s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+		// only a pin on the degraded node goes, a fallback's trouble leaves the pin alone
+		key := s.unwrapKey(metadata)
+		if pinned, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key); len(pinned) > 0 && pinned[0] == proxyName {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
+		}
 	}
 
 	s.saveStatsRecord(target, proxy, statsSnapshot)
