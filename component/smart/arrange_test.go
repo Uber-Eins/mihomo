@@ -71,25 +71,65 @@ func TestBulkRatePeakAndFade(t *testing.T) {
 }
 
 func TestDelayWeightSpread(t *testing.T) {
-	base := []NodeWithWeight{
-		{"hkt-70", DelayWeight(70)},
-		{"hkt-80", DelayWeight(80)},
-		{"jp-120", DelayWeight(120)},
-		{"sg-150", DelayWeight(150)},
-		{"far-500", DelayWeight(500)},
-	}
-	primary := map[string]bool{}
-	for _, target := range []string{"site-1", "site-2", "site-3", "site-4", "site-5", "site-6", "site-7", "site-8"} {
-		got := append([]NodeWithWeight(nil), base...)
-		SpreadCandidates(target, got, 15)
-		require.Equal(t, "far-500", got[4].Node)
-		primary[got[0].Node] = true
-	}
-	require.Greater(t, len(primary), 1)
+	const untested uint16 = 0xffff
+	targets := []string{"site-1", "site-2", "site-3", "site-4", "site-5", "site-6", "site-7", "site-8"}
 
-	kept := append([]NodeWithWeight(nil), base...)
-	SpreadCandidates("site-1", kept, 0)
-	require.Equal(t, base, kept)
+	t.Run("tested tier spreads and keeps slow and untested behind", func(t *testing.T) {
+		base := []NodeWithWeight{
+			{"hkt-70", DelayWeight(70, 70)},
+			{"hkt-80", DelayWeight(80, 70)},
+			{"jp-120", DelayWeight(120, 70)},
+			{"sg-150", DelayWeight(150, 70)},
+			{"far-500", DelayWeight(500, 70)},
+			{"untested", DelayWeight(untested, 70)},
+		}
+		primary := map[string]bool{}
+		for _, target := range targets {
+			got := append([]NodeWithWeight(nil), base...)
+			SpreadCandidates(target, got, 15)
+			require.Equal(t, "far-500", got[4].Node)
+			require.Equal(t, "untested", got[5].Node)
+			primary[got[0].Node] = true
+		}
+		require.Greater(t, len(primary), 1)
+
+		kept := append([]NodeWithWeight(nil), base...)
+		SpreadCandidates("site-1", kept, 0)
+		require.Equal(t, base, kept)
+	})
+
+	t.Run("all untested nodes spread across targets", func(t *testing.T) {
+		base := []NodeWithWeight{
+			{"hkt-1", DelayWeight(untested, untested)},
+			{"hkt-2", DelayWeight(untested, untested)},
+			{"jp-1", DelayWeight(untested, untested)},
+			{"sg-1", DelayWeight(untested, untested)},
+		}
+		primary := map[string]bool{}
+		for _, target := range targets {
+			got := append([]NodeWithWeight(nil), base...)
+			SpreadCandidates(target, got, 15)
+			primary[got[0].Node] = true
+		}
+		require.Greater(t, len(primary), 1)
+	})
+
+	t.Run("high-latency tier spreads relative to minDelay", func(t *testing.T) {
+		base := []NodeWithWeight{
+			{"n-1100", DelayWeight(1100, 1100)},
+			{"n-1150", DelayWeight(1150, 1100)},
+			{"n-1200", DelayWeight(1200, 1100)},
+			{"n-1800", DelayWeight(1800, 1100)},
+		}
+		primary := map[string]bool{}
+		for _, target := range targets {
+			got := append([]NodeWithWeight(nil), base...)
+			SpreadCandidates(target, got, 15)
+			require.Equal(t, "n-1800", got[3].Node)
+			primary[got[0].Node] = true
+		}
+		require.Greater(t, len(primary), 1)
+	})
 }
 
 func TestRankCandidatesSlowDemotionBeforeSpread(t *testing.T) {

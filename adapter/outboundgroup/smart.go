@@ -1107,12 +1107,18 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 			tierCap++
 		}
 		if tierCap >= 2 {
+			minDelay := filtered[0].key.delay
+			for i := 1; i < tierCap; i++ {
+				if filtered[i].key.delay < minDelay {
+					minDelay = filtered[i].key.delay
+				}
+			}
 			byName := make(map[string]keyedProxy, tierCap)
 			cands := make([]smart.NodeWithWeight, tierCap)
 			for i := 0; i < tierCap; i++ {
 				name := filtered[i].proxy.Name()
 				byName[name] = filtered[i]
-				cands[i] = smart.NodeWithWeight{Node: name, Weight: smart.DelayWeight(filtered[i].key.delay)}
+				cands[i] = smart.NodeWithWeight{Node: name, Weight: smart.DelayWeight(filtered[i].key.delay, minDelay)}
 			}
 			sort.SliceStable(cands, func(i, j int) bool { return cands[i].Weight > cands[j].Weight })
 			smart.SpreadCandidates(metadata.SmartTarget, cands, s.spreadTolerance)

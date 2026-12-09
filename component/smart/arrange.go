@@ -109,9 +109,22 @@ func SlowNodes(rates map[string]float64, minKBs float64, relative bool) map[stri
 	return slow
 }
 
-// DelayWeight maps a test delay (ms) to a descending score in (0, 1] for cold-start spreading.
-func DelayWeight(delay uint16) float64 {
-	return math.Exp(-float64(delay) / 1000.0)
+// DelayWeight maps a test delay (ms) relative to the tier's minimum delay to a descending
+// score in [0, 1] for cold-start spreading. When minDelay is 0xffff (no node has been tested
+// yet), every node scores 1.0 so targets spread across all usable nodes; when some nodes are
+// tested, untested (0xffff) nodes score 0 so they stay behind tested ones.
+func DelayWeight(delay, minDelay uint16) float64 {
+	const untestedDelay uint16 = 0xffff
+	if minDelay == untestedDelay {
+		return 1.0
+	}
+	if delay == untestedDelay {
+		return 0
+	}
+	if delay <= minDelay {
+		return 1.0
+	}
+	return math.Exp(-float64(delay-minDelay) / 1000.0)
 }
 
 // SpreadCandidates reorders, in place, the nodes within the tolerance of the top weight by
