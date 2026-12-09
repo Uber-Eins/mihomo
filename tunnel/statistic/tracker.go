@@ -28,26 +28,28 @@ type timeBucket struct {
 }
 
 type bucketWindow struct {
-	buckets    []timeBucket
-	interval   int64
-	windowMs   int64
-	mu         sync.Mutex
-	lastSlot   int64
-	cachedRate atomic.Int64
+	buckets     []timeBucket
+	interval    int64
+	windowMs    int64
+	mu          sync.Mutex
+	lastSlot    int64
+	activeSlots int64
+	cachedRate  atomic.Int64
 }
 
 type TrackerInfo struct {
-	UUID            uuid.UUID    `json:"id"`
-	Metadata        *C.Metadata  `json:"metadata"`
-	UploadTotal     atomic.Int64 `json:"upload"`
-	DownloadTotal   atomic.Int64 `json:"download"`
-	Start           time.Time    `json:"start"`
-	Chain           C.Chain      `json:"chains"`
-	ProviderChain   C.Chain      `json:"providerChains"`
-	Rule            string       `json:"rule"`
-	RulePayload     string       `json:"rulePayload"`
-	MaxUploadRate   atomic.Int64 `json:"maxUploadRate"`
-	MaxDownloadRate atomic.Int64 `json:"maxDownloadRate"`
+	UUID             uuid.UUID    `json:"id"`
+	Metadata         *C.Metadata  `json:"metadata"`
+	UploadTotal      atomic.Int64 `json:"upload"`
+	DownloadTotal    atomic.Int64 `json:"download"`
+	Start            time.Time    `json:"start"`
+	Chain            C.Chain      `json:"chains"`
+	ProviderChain    C.Chain      `json:"providerChains"`
+	Rule             string       `json:"rule"`
+	RulePayload      string       `json:"rulePayload"`
+	MaxUploadRate    atomic.Int64 `json:"maxUploadRate"`
+	MaxDownloadRate  atomic.Int64 `json:"maxDownloadRate"`
+	ActiveDownloadMs atomic.Int64 `json:"-"`
 }
 
 type tcpTracker struct {
@@ -76,7 +78,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
-	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download, &tt.ActiveDownloadMs))
 	return n, err
 }
 
@@ -87,7 +89,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
-	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+	tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download, &tt.ActiveDownloadMs))
 	return
 }
 
@@ -97,7 +99,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 			tt.manager.PushDownloaded(download)
 		}
 		tt.DownloadTotal.Add(download)
-		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download))
+		tt.TrackerInfo.MaxDownloadRate.Store(tt.downloadBucketWindow.updateMaxRate(download, &tt.ActiveDownloadMs))
 	}}
 }
 
@@ -108,7 +110,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload, nil))
 	return n, err
 }
 
@@ -119,7 +121,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
-	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+	tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload, nil))
 	return
 }
 
@@ -129,7 +131,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 			tt.manager.PushUploaded(upload)
 		}
 		tt.UploadTotal.Add(upload)
-		tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload))
+		tt.TrackerInfo.MaxUploadRate.Store(tt.uploadBucketWindow.updateMaxRate(upload, nil))
 	}}
 }
 
@@ -212,7 +214,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
-	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
+	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download, &ut.ActiveDownloadMs))
 	return n, addr, err
 }
 
@@ -223,7 +225,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
-	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download))
+	ut.TrackerInfo.MaxDownloadRate.Store(ut.downloadBucketWindow.updateMaxRate(download, &ut.ActiveDownloadMs))
 	return
 }
 
@@ -234,7 +236,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ut.manager.PushUploaded(upload)
 	}
 	ut.UploadTotal.Add(upload)
-	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload))
+	ut.TrackerInfo.MaxUploadRate.Store(ut.uploadBucketWindow.updateMaxRate(upload, nil))
 	return n, err
 }
 
@@ -299,21 +301,33 @@ func newBucketWindow(bucketCount int, intervalMs int64) *bucketWindow {
 	}
 }
 
-func (w *bucketWindow) updateMaxRate(bytes int64) int64 {
+func (w *bucketWindow) updateMaxRate(bytes int64, activeMs *atomic.Int64) int64 {
 	if bytes <= 0 {
 		return w.cachedRate.Load()
 	}
-	nowMs := time.Now().UnixNano() / 1e6
+	w.mu.Lock()
+	result := w.updateSlot(bytes, time.Now().UnixMilli(), activeMs)
+	w.mu.Unlock()
+	return result
+}
+
+// updateSlot accounts for positive bytes while holding mu.
+func (w *bucketWindow) updateSlot(bytes, nowMs int64, activeMs *atomic.Int64) int64 {
 	slot := nowMs / w.interval
 	idx := int(slot % int64(len(w.buckets)))
 	bucketStart := slot * w.interval
 
-	w.mu.Lock()
-	if w.buckets[idx].startMs != bucketStart {
-		w.buckets[idx].startMs = bucketStart
-		w.buckets[idx].bytes = 0
+	bucket := &w.buckets[idx]
+	if bucket.startMs != bucketStart {
+		*bucket = timeBucket{startMs: bucketStart}
 	}
-	w.buckets[idx].bytes += bytes
+	if bucket.bytes == 0 {
+		w.activeSlots++
+		if activeMs != nil {
+			activeMs.Store(w.activeSlots * w.interval)
+		}
+	}
+	bucket.bytes += bytes
 
 	if slot != w.lastSlot {
 		w.lastSlot = slot
@@ -329,11 +343,9 @@ func (w *bucketWindow) updateMaxRate(bytes int64) int64 {
 		}
 		w.cachedRate.Store(maxRate)
 	} else {
-		if r := w.buckets[idx].bytes * 1000 / w.interval; r > w.cachedRate.Load() {
+		if r := bucket.bytes * 1000 / w.interval; r > w.cachedRate.Load() {
 			w.cachedRate.Store(r)
 		}
 	}
-	result := w.cachedRate.Load()
-	w.mu.Unlock()
-	return result
+	return w.cachedRate.Load()
 }

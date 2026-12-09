@@ -55,3 +55,12 @@ func TestSmartDialFailure(t *testing.T) {
 		require.NoError(t, smartDialFailure(dialCtx, dialErr, floor))
 	})
 }
+
+func TestBulkDownloadSample(t *testing.T) {
+	const mib = 1 << 20
+	require.Zero(t, bulkDownloadSample(mib-1, 300, false))
+	require.Zero(t, bulkDownloadSample(mib, 299, false))
+	require.Zero(t, bulkDownloadSample(mib, 300, true))
+	require.InDelta(t, 1024.0/0.3, bulkDownloadSample(mib, 300, false), 1e-9)
+	require.Equal(t, 2048.0, bulkDownloadSample(2*mib, 1000, false))
+}

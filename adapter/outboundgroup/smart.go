@@ -24,6 +24,7 @@ import (
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singleflight"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/mmdb"
@@ -89,12 +90,15 @@ var (
 )
 
 type SmartOption struct {
-	PolicyPriority string  `group:"policy-priority,omitempty"`
-	UseLightGBM    bool    `group:"uselightgbm,omitempty"`
-	CollectData    bool    `group:"collectdata,omitempty"`
-	SampleRate     float64 `group:"sample-rate,omitempty"`
-	PreferASN      bool    `group:"prefer-asn,omitempty"`
-	Tolerance      uint16  `group:"tolerance,omitempty"`
+	PolicyPriority   string  `group:"policy-priority,omitempty"`
+	UseLightGBM      bool    `group:"uselightgbm,omitempty"`
+	CollectData      bool    `group:"collectdata,omitempty"`
+	SampleRate       float64 `group:"sample-rate,omitempty"`
+	PreferASN        bool    `group:"prefer-asn,omitempty"`
+	Tolerance        uint16  `group:"tolerance,omitempty"`
+	MinDownloadSpeed string  `group:"min-download-speed,omitempty"`
+	// nil defaults to 15%; zero or negative keeps the weight order, min-download-speed still applies
+	SpreadTolerance *int `group:"spread-tolerance,omitempty"`
 }
 
 type Smart struct {
@@ -112,16 +116,26 @@ type Smart struct {
 	expectedStatus string
 	disableUDP     bool
 
-	dataCollector  *lightgbm.DataCollector
-	weightModel    *lightgbm.WeightModel
-	policyPriority []priorityRule
-	priorityCache  xsync.Map[string, float64]
-	sampleRate     float64
-	useLightGBM    bool
-	collectData    bool
-	preferASN      bool
-	hostFailLimit  atomic.Int32
-	tolerance      uint16
+	dataCollector    *lightgbm.DataCollector
+	weightModel      *lightgbm.WeightModel
+	policyPriority   []priorityRule
+	priorityCache    xsync.Map[string, float64]
+	sampleRate       float64
+	useLightGBM      bool
+	collectData      bool
+	preferASN        bool
+	hostFailLimit    atomic.Int32
+	tolerance        uint16
+	minDownloadSpeed string
+	minDownloadKBs   float64
+	spreadTolerance  int
+
+	// measured download rates: the snapshot is rescanned from the store, the fresh
+	// maps take every new sample at once and win over the snapshot
+	bulkTargets    atomic.Pointer[map[string]map[string]smart.BulkRate]
+	bulkPriors     atomic.Pointer[map[string]smart.BulkRate]
+	bulkFresh      xsync.Map[string, smart.BulkRate]
+	bulkFreshPrior xsync.Map[string, smart.BulkRate]
 
 	freshNodesGroup singleflight.Group[nodeResult]
 
@@ -188,6 +202,11 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		option.URL = C.DefaultTestURL
 	}
 
+	spreadTolerance := 15
+	if smartOption.SpreadTolerance != nil {
+		spreadTolerance = *smartOption.SpreadTolerance
+	}
+
 	configFile := C.Path.Config()
 	configName := strings.TrimSuffix(filepath.Base(configFile), filepath.Ext(configFile))
 
@@ -205,17 +224,20 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
-		testUrl:        option.URL,
-		expectedStatus: option.ExpectedStatus,
-		configName:     configName,
-		disableUDP:     option.DisableUDP,
-		policyPriority: make([]priorityRule, 0),
-		sampleRate:     1,
-		useLightGBM:    smartOption.UseLightGBM,
-		collectData:    smartOption.CollectData,
-		preferASN:      smartOption.PreferASN,
-		tolerance:      smartOption.Tolerance,
-		lossSampler:    tcpstats.NewLossSampler(),
+		testUrl:          option.URL,
+		expectedStatus:   option.ExpectedStatus,
+		configName:       configName,
+		disableUDP:       option.DisableUDP,
+		policyPriority:   make([]priorityRule, 0),
+		sampleRate:       1,
+		useLightGBM:      smartOption.UseLightGBM,
+		collectData:      smartOption.CollectData,
+		preferASN:        smartOption.PreferASN,
+		tolerance:        smartOption.Tolerance,
+		minDownloadSpeed: smartOption.MinDownloadSpeed,
+		minDownloadKBs:   float64(utils.StringToBps(smartOption.MinDownloadSpeed)) / 1024,
+		spreadTolerance:  spreadTolerance,
+		lossSampler:      tcpstats.NewLossSampler(),
 	}
 
 	s.hostFailLimit.Store(int32(s.maxFailedTimes))
@@ -329,7 +351,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				}
 				finalErr = err
 				if failure != nil {
-					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, failure)
+					go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, 0, nil, nil, failure)
 				}
 				continue
 			}
@@ -426,7 +448,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		}
 		if failure := smartDialFailure(ctx, err, connectTime); failure != nil {
 			// metadata may be re-written by a later retry's selectProxies.
-			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, failure)
+			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, 0, nil, nil, failure)
 		}
 		return nil, connectTime, err
 	}
@@ -633,7 +655,7 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 			if !keepPin {
 				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
 			}
-			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, nil, nil, err)
+			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		})
 	}
 
@@ -724,21 +746,23 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(map[string]any{
-		"type":            s.Type().String(),
-		"now":             s.Now(),
-		"all":             all,
-		"testUrl":         s.testUrl,
-		"expectedStatus":  s.expectedStatus,
-		"fixed":           s.selected,
-		"hidden":          s.Hidden(),
-		"icon":            s.Icon(),
-		"emptyFallback":   s.EmptyFallback().Name(),
-		"policy-priority": policyPriorityBuf.String(),
-		"useLightGBM":     s.useLightGBM,
-		"collectData":     s.collectData,
-		"sampleRate":      s.sampleRate,
-		"preferASN":       s.preferASN,
-		"tolerance":       s.tolerance,
+		"type":               s.Type().String(),
+		"now":                s.Now(),
+		"all":                all,
+		"testUrl":            s.testUrl,
+		"expectedStatus":     s.expectedStatus,
+		"fixed":              s.selected,
+		"hidden":             s.Hidden(),
+		"icon":               s.Icon(),
+		"emptyFallback":      s.EmptyFallback().Name(),
+		"policy-priority":    policyPriorityBuf.String(),
+		"useLightGBM":        s.useLightGBM,
+		"collectData":        s.collectData,
+		"sampleRate":         s.sampleRate,
+		"preferASN":          s.preferASN,
+		"tolerance":          s.tolerance,
+		"min-download-speed": s.minDownloadSpeed,
+		"spread-tolerance":   s.spreadTolerance,
 	})
 }
 
@@ -803,13 +827,56 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		}
 		selected = append(selected, proxy)
 	}
-	// a pinned candidate list is used as is, it is not padded from the rest
-	if weights == nil && len(selected) > 0 {
-		return selected, softSkipped
+
+	// memoized: Defer takes a lock and moves the half-open state, it runs once per node
+	padChecked := make(map[string]bool, len(all))
+	padEligible := func(p C.Proxy) bool {
+		name := p.Name()
+		if eligible, ok := padChecked[name]; ok {
+			return eligible
+		}
+		eligible := false
+		if _, isCandidate := nameIndex[name]; !isCandidate &&
+			(wtFailNodes[name] == 0 || (wtBlocked && wtFailNodes[name] != 1)) &&
+			!blockedNodes[name] && p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) {
+			eligible = !s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout)
+		}
+		padChecked[name] = eligible
+		return eligible
 	}
 
-	if len(selected) >= len(all) {
-		return selected, softSkipped
+	// a node measured slow goes behind every other usable node, untried ones included,
+	// so a slow first winner cannot keep the target and the others still get traffic
+	var slow map[string]bool
+	var slowTail []C.Proxy
+	if s.speedAware() {
+		usable := append([]C.Proxy(nil), selected...)
+		for _, p := range all {
+			if padEligible(p) {
+				usable = append(usable, p)
+			}
+		}
+		slow = s.slowNodes(metadata.SmartTarget, usable)
+		if len(slow) > 0 {
+			kept := make([]C.Proxy, 0, len(selected))
+			for _, p := range selected {
+				if slow[p.Name()] {
+					slowTail = append(slowTail, p)
+				} else {
+					kept = append(kept, p)
+				}
+			}
+			selected = kept
+		}
+	}
+
+	// a pinned candidate list is used as is, it is not padded from the rest, unless all of it is slow
+	if weights == nil && len(selected) > 0 {
+		return append(selected, slowTail...), softSkipped
+	}
+
+	if len(selected)+len(slowTail) >= len(all) {
+		return append(selected, slowTail...), softSkipped
 	}
 
 	if len(selected) >= minCount {
@@ -869,34 +936,28 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	filtered := make([]keyedProxy, 0, len(all))
 	for _, kp := range ranked {
-		name := kp.proxy.Name()
-		if _, isCandidate := nameIndex[name]; isCandidate {
-			continue
+		if padEligible(kp.proxy) {
+			filtered = append(filtered, kp)
 		}
-		if wtFailNodes[name] != 0 {
-			if !wtBlocked || wtFailNodes[name] == 1 {
-				continue
-			}
-		}
-		if blockedNodes[name] {
-			continue
-		}
-		if !kp.proxy.AliveForTestUrl(s.testUrl) || (isUDP && !kp.proxy.SupportUDP()) {
-			continue
-		}
-		if s.exitWatch.Defer(wildcardTarget, name, now, smart.ProbeTimeout) {
-			continue
-		}
-		filtered = append(filtered, kp)
 	}
 
 	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
 
 	for _, kp := range filtered {
-		selected = append(selected, kp.proxy)
 		if len(selected) >= minCount {
 			break
 		}
+		if slow[kp.proxy.Name()] {
+			slowTail = append(slowTail, kp.proxy)
+			continue
+		}
+		selected = append(selected, kp.proxy)
+	}
+	for _, p := range slowTail {
+		if len(selected) >= minCount {
+			break
+		}
+		selected = append(selected, p)
 	}
 
 	rankedSorted := false
@@ -1006,7 +1067,7 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		if proxiesName, weights := s.store.GetPrefetchResult(s.Name(), s.configName, metadata.SmartTarget, isUDP); len(proxiesName) > 0 {
 			return proxiesName, weights
 		}
-		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, metadata.SmartTarget, isUDP); err == nil && len(proxiesName) > 0 {
+		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, metadata.SmartTarget, isUDP, s.spreadTolerance); err == nil && len(proxiesName) > 0 {
 			return proxiesName, weights
 		}
 		return nil, nil
@@ -1485,9 +1546,16 @@ func testUrlHostOf(raw string) string {
 	return ""
 }
 
+func bulkDownloadSample(downloadBytes, activeMs int64, skip bool) float64 {
+	if skip || downloadBytes < 1<<20 || activeMs < 300 {
+		return 0
+	}
+	return (float64(downloadBytes) / 1024) / (float64(activeMs) / 1000)
+}
+
 func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate,
-	connectionDuration int64, tcpStats, windowStats *tcpstats.Stats, err error,
+	activeDownloadMs, connectionDuration int64, tcpStats, windowStats *tcpstats.Stats, err error,
 ) {
 	if proxy.Type() == C.Compatible || proxy.Type() == C.Reject || proxy.Type() == C.Pass || proxy.Type() == C.RejectDrop {
 		return
@@ -1497,6 +1565,8 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	if s.testUrlHost != "" && strings.EqualFold(metadata.Host, s.testUrlHost) {
 		return
 	}
+	// udp is voice, games and streams paced by the application, it says nothing about the line
+	bulkSample := bulkDownloadSample(downloadTotal, activeDownloadMs, metadata.SmartBlock == "degraded" || metadata.NetWork == C.UDP)
 	// failure flood suppression: short-circuit heavy work when recent failures reach the threshold to avoid a disconnect storm (including Direct nodes)
 	now := time.Now().Unix()
 	if err == nil {
@@ -1635,6 +1705,9 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	if maxDownloadRateKB > atomicRecord.MaxDownloadRate() {
 		atomicRecord.SetMaxDownloadRate(maxDownloadRateKB)
 	}
+	if bulkSample > 0 {
+		s.noteBulkRate(target, proxyName, atomicRecord.AddBulkDownloadSample(bulkSample, now))
+	}
 
 	// the model and the collected data only see judged windows
 	evidenceLossRate := windowRate
@@ -1741,6 +1814,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 			connectionDuration := time.Since(info.Start).Milliseconds()
 			maxUploadRate := info.MaxUploadRate.Load()
 			maxDownloadRate := info.MaxDownloadRate.Load()
+			activeDownloadMs := info.ActiveDownloadMs.Load()
 
 			latency := firstReadLatency.Load()
 			readErr := firstReadErr.Load()
@@ -1769,7 +1843,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 				closeErr = nil
 			}
 
-			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, tcpStats, windowStats, closeErr)
+			go s.recordConnectionStats(metadata, proxy, connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, activeDownloadMs, connectionDuration, tcpStats, windowStats, closeErr)
 			return
 		}
 	})
@@ -1785,6 +1859,7 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 			connectionDuration := time.Since(info.Start).Milliseconds()
 			maxUploadRate := info.MaxUploadRate.Load()
 			maxDownloadRate := info.MaxDownloadRate.Load()
+			activeDownloadMs := info.ActiveDownloadMs.Load()
 
 			closeErr := observedReadErr.Load()
 			if closeErr == nil {
@@ -1796,7 +1871,7 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 			}
 
 			go s.recordConnectionStats(metadata, proxy, connectTime, udpLatency.Load(),
-				uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration, nil, nil, closeErr)
+				uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, activeDownloadMs, connectionDuration, nil, nil, closeErr)
 			return
 		}
 	})
@@ -2403,6 +2478,9 @@ func (s *Smart) InitSmart() {
 
 	s.startTimedTask(10*time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, true)
 	s.startTimedTask(5*time.Minute, prefetchInterval, "Group targets prefetch", s.runPrefetch, false)
+	if s.speedAware() {
+		s.startTimedTask(10*time.Second, prefetchInterval, "Group download rates refresh", s.refreshBulkRates, false)
+	}
 	s.startTimedTask(1*time.Minute, claimInterval, "Group network claims refresh", s.claimASNEvidence, false)
 	s.startTimedTask(5*time.Minute, checkInterval, "Group nodes stable check", s.checkNodesStable, false)
 	s.startTimedTask(5*time.Minute, rankingInterval, "Group nodes Ranking", s.updateNodeRanking, false)
@@ -2476,13 +2554,81 @@ func (s *Smart) startTimedTask(initialDelay, interval time.Duration, taskName st
 	}()
 }
 
+func (s *Smart) speedAware() bool {
+	return s.minDownloadKBs > 0 || s.spreadTolerance > 0
+}
+
+func (s *Smart) refreshBulkRates() {
+	scanAt := time.Now().Unix()
+	targets, priors := s.store.ScanBulkRates(s.Name(), s.configName, scanAt)
+	if targets == nil {
+		return
+	}
+	s.bulkTargets.Store(&targets)
+	s.bulkPriors.Store(&priors)
+	// the scan already holds every sample before it; a sample of the same second may
+	// have missed it, so only strictly older entries go
+	stale := func(_ string, rate smart.BulkRate) (bool, bool) { return rate.Updated < scanAt, false }
+	s.bulkFresh.DeleteMatching(stale)
+	s.bulkFreshPrior.DeleteMatching(stale)
+}
+
+func (s *Smart) noteBulkRate(target, node string, rate smart.BulkRate) {
+	if !rate.Known() {
+		return
+	}
+	s.bulkFresh.Store(target+"\x00"+node, rate)
+	now := time.Now().Unix()
+	// two targets of a node can finish at once, keep the faster one
+	s.bulkFreshPrior.Compute(node, func(prior smart.BulkRate, loaded bool) (smart.BulkRate, xsync.ComputeOp) {
+		if loaded && prior.At(now) >= rate.At(now) {
+			return prior, xsync.CancelOp
+		}
+		return rate, xsync.UpdateOp
+	})
+}
+
+// bulkRateFor is the node's faded rate for the target, else its best rate on any target.
+func (s *Smart) bulkRateFor(target, node string, now int64) (float64, bool) {
+	if rate, ok := s.bulkFresh.Load(target + "\x00" + node); ok {
+		return rate.At(now), true
+	}
+	if targets := s.bulkTargets.Load(); targets != nil {
+		if rate, ok := (*targets)[target][node]; ok {
+			return rate.At(now), true
+		}
+	}
+	best, known := 0.0, false
+	if rate, ok := s.bulkFreshPrior.Load(node); ok {
+		best, known = rate.At(now), true
+	}
+	if priors := s.bulkPriors.Load(); priors != nil {
+		if rate, ok := (*priors)[node]; ok {
+			best, known = math.Max(best, rate.At(now)), true
+		}
+	}
+	return best, known
+}
+
+// slowNodes returns the nodes among the given ones measured below the expected speed.
+func (s *Smart) slowNodes(target string, nodes []C.Proxy) map[string]bool {
+	now := time.Now().Unix()
+	rates := make(map[string]float64, len(nodes))
+	for _, p := range nodes {
+		if rate, ok := s.bulkRateFor(target, p.Name(), now); ok {
+			rates[p.Name()] = rate
+		}
+	}
+	return smart.SlowNodes(rates, s.minDownloadKBs, s.spreadTolerance > 0)
+}
+
 func (s *Smart) runPrefetch() {
 	proxies := s.GetProxies(true)
 	proxyMap := make(map[string]bool, len(proxies))
 	for _, proxy := range proxies {
 		proxyMap[proxy.Name()] = true
 	}
-	s.store.RunPrefetch(s.Name(), s.configName, proxyMap)
+	s.store.RunPrefetch(s.Name(), s.configName, proxyMap, s.spreadTolerance)
 }
 
 func (s *Smart) updateNodeRanking() {

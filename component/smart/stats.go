@@ -62,6 +62,9 @@ type StatsRecord struct {
 	DownloadTotal      float64            `json:"download_total"`
 	MaxUploadRate      float64            `json:"max_upload_rate"`
 	MaxDownloadRate    float64            `json:"max_download_rate"`
+	BulkDownloadRate   float64            `json:"bulk_download_rate,omitempty"`
+	BulkSamples        int64              `json:"bulk_samples,omitempty"`
+	BulkUpdated        int64              `json:"bulk_updated,omitempty"`
 	ConnectionDuration float64            `json:"connection_duration"`
 	LossRate           float64            `json:"loss_rate,omitempty"`
 	CumulSent          uint64             `json:"cumul_sent,omitempty"`
@@ -87,14 +90,17 @@ type AtomicStatsRecord struct {
 	latency     atomic.Int64
 	lastUsed    atomic.Int64
 
-	uploadTotal     atomic.Float64
-	downloadTotal   atomic.Float64
-	duration        atomic.Float64
-	maxUploadRate   atomic.Float64
-	maxDownloadRate atomic.Float64
-	lossRate        atomic.Float64
-	cumulSent       atomic.Int64
-	cumulRetrans    atomic.Int64
+	uploadTotal      atomic.Float64
+	downloadTotal    atomic.Float64
+	duration         atomic.Float64
+	maxUploadRate    atomic.Float64
+	maxDownloadRate  atomic.Float64
+	bulkDownloadRate atomic.Float64
+	bulkSamples      atomic.Int64
+	bulkUpdated      atomic.Int64
+	lossRate         atomic.Float64
+	cumulSent        atomic.Int64
+	cumulRetrans     atomic.Int64
 
 	weights *lru.LruCache[string, float64]
 }
@@ -213,6 +219,9 @@ func (s *Store) loadAtomicRecord(group, config, target, proxy string) *AtomicSta
 	r.duration.Store(existingRecord.ConnectionDuration)
 	r.maxUploadRate.Store(existingRecord.MaxUploadRate)
 	r.maxDownloadRate.Store(existingRecord.MaxDownloadRate)
+	r.bulkDownloadRate.Store(existingRecord.BulkDownloadRate)
+	r.bulkSamples.Store(existingRecord.BulkSamples)
+	r.bulkUpdated.Store(existingRecord.BulkUpdated)
 	r.lossRate.Store(existingRecord.LossRate)
 	r.cumulSent.Store(int64(existingRecord.CumulSent))
 	r.cumulRetrans.Store(int64(existingRecord.CumulRetrans))
@@ -239,6 +248,9 @@ func (record *AtomicStatsRecord) CreateStatsSnapshot(cacheKey string) *StatsReco
 		DownloadTotal:      record.downloadTotal.Load(),
 		MaxUploadRate:      record.maxUploadRate.Load(),
 		MaxDownloadRate:    record.maxDownloadRate.Load(),
+		BulkDownloadRate:   record.bulkDownloadRate.Load(),
+		BulkSamples:        record.bulkSamples.Load(),
+		BulkUpdated:        record.bulkUpdated.Load(),
 		ConnectionDuration: record.duration.Load(),
 		LossRate:           record.lossRate.Load(),
 		CumulSent:          uint64(record.cumulSent.Load()),
@@ -345,6 +357,15 @@ func (r *AtomicStatsRecord) MaxDownloadRate() float64 {
 
 func (r *AtomicStatsRecord) SetMaxDownloadRate(v float64) {
 	r.maxDownloadRate.Store(v)
+}
+
+// AddBulkDownloadSample folds a sample into the faded peak. The caller holds the target-node lock.
+func (r *AtomicStatsRecord) AddBulkDownloadSample(rateKBs float64, now int64) BulkRate {
+	rate := BulkRate{Rate: r.bulkDownloadRate.Load(), Samples: r.bulkSamples.Load(), Updated: r.bulkUpdated.Load()}.Add(rateKBs, now)
+	r.bulkDownloadRate.Store(rate.Rate)
+	r.bulkSamples.Store(rate.Samples)
+	r.bulkUpdated.Store(rate.Updated)
+	return rate
 }
 
 func (r *AtomicStatsRecord) Duration() float64 {
@@ -476,7 +497,7 @@ func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.
 				continue
 			}
 			if weights[i] < AllowedWeight {
-				break
+				continue // arranged candidate weights need not be descending
 			}
 			score := 1.0 / float64(i+1)
 			if score < 1e-4 {
@@ -572,7 +593,7 @@ func (s *Store) StoreNodeWeightRanking(group, config string, ranking NodeRank) {
 	})
 }
 
-func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool) ([]string, []float64, error) {
+func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool, spreadTolerance int) ([]string, []float64, error) {
 	if target == "" {
 		return nil, nil, errors.New("empty target")
 	}
@@ -582,69 +603,58 @@ func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool) 
 		return nil, nil, err
 	}
 
-	return s.bestProxyForTargetFrom(allStatsMap, group, config, target, isUDP)
-}
-
-func (s *Store) bestProxyForTargetFrom(allStatsMap map[string]map[string][]byte, group, config, target string, isUDP bool) ([]string, []float64, error) {
-	now := time.Now().Unix()
-	minDecay := 0.4
-
-	getTimeDecay := func(lastUsedTime int64) float64 {
-		return GetTimeDecayWithCache(lastUsedTime, now, minDecay)
+	stats := allStatsMap[target]
+	if len(stats) == 0 {
+		stats, _ = s.GetStatsForTarget(group, config, target, "")
+	}
+	weights := targetWeights(stats, isUDP)
+	if len(weights) == 0 {
+		return nil, nil, errors.New("no best node with enough weight")
 	}
 
+	names, sortedWeights := rankCandidates(target, weights, spreadTolerance)
+	return names, sortedWeights, nil
+}
+
+func targetWeights(stats map[string][]byte, isUDP bool) map[string]float64 {
+	now := time.Now().Unix()
 	weightType := WeightTypeTCP
 	if isUDP {
 		weightType = WeightTypeUDP
 	}
 
-	nodesWithWeight := make(map[string]float64)
-
-	stats := allStatsMap[target]
-	if len(stats) == 0 {
-		stats, _ = s.GetStatsForTarget(group, config, target, "")
-	}
-
-	for nodeName, data := range stats {
+	weights := make(map[string]float64)
+	for node, data := range stats {
 		var record StatsRecord
 		if json.Unmarshal(data, &record) != nil {
 			continue
 		}
-		var weight float64
-		if record.Weights != nil {
-			weight = record.Weights[weightType]
-		}
-		if weight > 0 {
-			timeDecay := getTimeDecay(record.LastUsed)
-			nodesWithWeight[nodeName] = weight * timeDecay
+		if weight := record.Weights[weightType]; weight > 0 {
+			weights[node] = weight * GetTimeDecayWithCache(record.LastUsed, now, 0.4)
 		}
 	}
+	return weights
+}
 
-	if len(nodesWithWeight) == 0 {
-		return nil, nil, errors.New("no best node with enough weight")
+func rankCandidates(target string, weights map[string]float64, spreadTolerance int) ([]string, []float64) {
+	nodes := make([]NodeWithWeight, 0, len(weights))
+	for node, weight := range weights {
+		nodes = append(nodes, NodeWithWeight{node, weight})
 	}
-
-	nodeList := make([]NodeWithWeight, 0, len(nodesWithWeight))
-	for node, weight := range nodesWithWeight {
-		nodeList = append(nodeList, NodeWithWeight{node, weight})
-	}
-
-	sort.Slice(nodeList, func(i, j int) bool {
-		if nodeList[i].Weight != nodeList[j].Weight {
-			return nodeList[i].Weight > nodeList[j].Weight
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Weight != nodes[j].Weight {
+			return nodes[i].Weight > nodes[j].Weight
 		}
-		return nodeList[i].Node < nodeList[j].Node
+		return nodes[i].Node < nodes[j].Node
 	})
+	spreadCandidates(target, nodes, spreadTolerance)
 
-	n := len(nodeList)
-	bestNodes := make([]string, n)
-	bestWeights := make([]float64, n)
-	for i, nw := range nodeList {
-		bestNodes[i] = nw.Node
-		bestWeights[i] = nw.Weight
+	names := make([]string, len(nodes))
+	sortedWeights := make([]float64, len(nodes))
+	for i, nw := range nodes {
+		names[i], sortedWeights[i] = nw.Node, nw.Weight
 	}
-
-	return bestNodes, bestWeights, nil
+	return names, sortedWeights
 }
 
 func (h targetMinHeap) Len() int            { return len(h) }
@@ -661,10 +671,13 @@ func (h *targetMinHeap) Pop() interface{} {
 
 func (s *Store) GetActiveTargets(group, config string, limit int) []ActiveTarget {
 	allStats, err := s.GetAllStats(group, config)
-	if err != nil || len(allStats) == 0 {
+	if err != nil {
 		return nil
 	}
+	return activeTargetsFrom(allStats, limit)
+}
 
+func activeTargetsFrom(allStats map[string]map[string][]byte, limit int) []ActiveTarget {
 	h := &targetMinHeap{}
 	heap.Init(h)
 
@@ -715,7 +728,7 @@ func (s *Store) GetActiveTargets(group, config string, limit int) []ActiveTarget
 	return sorted
 }
 
-func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int {
+func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool, spreadTolerance int) int {
 	log.Debugln("[SmartStore] Executing target pre-calculation for policy group [%s]", group)
 
 	if len(proxyMap) == 0 {
@@ -727,170 +740,71 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int 
 	prefetchLimit := globalCacheParams.MaxTargets / 2
 	globalCacheParams.mutex.RUnlock()
 
-	activeTargets := s.GetActiveTargets(group, config, prefetchLimit)
-
-	type prefetchItem struct {
-		target      string
-		isUDP       bool
-		bestNodes   []string
-		bestWeights []float64
+	allStatsMap, err := s.GetAllStats(group, config)
+	if err != nil {
+		return 0
 	}
+	activeTargets := activeTargetsFrom(allStatsMap, prefetchLimit)
 
-	items := make([]prefetchItem, 0, len(activeTargets))
-
-	hoistedStats, hoistedErr := s.GetAllStats(group, config)
-
-	bestFor := func(active ActiveTarget) ([]string, []float64, error) {
-		if hoistedErr == nil {
-			return s.bestProxyForTargetFrom(hoistedStats, group, config, active.Target, active.IsUDP)
-		}
-		return s.GetBestProxyForTarget(group, config, active.Target, active.IsUDP)
-	}
-
+	prefetchCount := 0
 	for _, active := range activeTargets {
-		bestNodes, bestWeights, err := bestFor(active)
-		if err != nil || len(bestNodes) == 0 {
+		target := active.Target
+		stats := allStatsMap[target]
+		weights := targetWeights(stats, active.IsUDP)
+		for node := range weights {
+			if !proxyMap[node] {
+				delete(weights, node)
+			}
+		}
+		if len(weights) == 0 {
 			continue
 		}
 
-		nodes := make([]string, 0, len(bestNodes))
-		weights := make([]float64, 0, len(bestWeights))
-		for i := 0; i < len(bestNodes); i++ {
-			if !proxyMap[bestNodes[i]] {
+		oldNodes, oldWeights := s.GetPrefetchResult(group, config, target, active.IsUDP)
+		for i, node := range oldNodes {
+			oldWeight := oldWeights[i]
+			if _, exists := stats[node]; !exists || (!proxyMap[node] && oldWeight > AllowedWeight) {
 				continue
 			}
-			nodes = append(nodes, bestNodes[i])
-			weights = append(weights, bestWeights[i])
-		}
-
-		if len(nodes) > 0 {
-			item := prefetchItem{
-				target:      active.Target,
-				isUDP:       active.IsUDP,
-				bestNodes:   nodes,
-				bestWeights: weights,
-			}
-			items = append(items, item)
-		}
-	}
-
-	targetNodeExistsCache := make(map[string]map[string]bool)
-
-	prefetchCount := 0
-
-	for _, item := range items {
-		oldNodes, oldWeights := s.GetPrefetchResult(group, config, item.target, item.isUDP)
-
-		target := item.target
-
-		networkType := "tcp"
-		if item.isUDP {
-			networkType = "udp"
-		}
-
-		var sortedNodes []string
-		var sortedWeights []float64
-		var needUpdate bool
-
-		if len(oldNodes) == 0 {
-			needUpdate = true
-			sortedNodes = item.bestNodes
-			sortedWeights = item.bestWeights
-		} else {
-			finalNodeMap := make(map[string]float64, len(oldNodes)+len(item.bestNodes))
-			for i, node := range oldNodes {
-				finalNodeMap[node] = oldWeights[i]
-			}
-
-			for i, newNode := range item.bestNodes {
-				newW := item.bestWeights[i]
-				if oldW, exists := finalNodeMap[newNode]; exists {
-					// prevent degrade recovery too fast
-					if oldW <= 0 || math.Abs(newW-oldW)/oldW > 0.1 {
-						finalNodeMap[newNode] = newW
-						needUpdate = true
-					}
-				} else {
-					finalNodeMap[newNode] = newW
-					needUpdate = true
-				}
-			}
-
-			// drop prefetch entries without stats, otherwise stale names stay listed.
-			nodeExistsMap, ok := targetNodeExistsCache[item.target]
-			if !ok {
-				nodeExistsMap = make(map[string]bool)
-				targetNodeExistsCache[item.target] = nodeExistsMap
-			}
-
-			for node := range finalNodeMap {
-				if !proxyMap[node] && finalNodeMap[node] > AllowedWeight {
-					delete(finalNodeMap, node)
-					continue
-				}
-				exists, checked := nodeExistsMap[node]
-				if !checked {
-					if nodeStats, err := s.GetStatsForTarget(group, config, item.target, node); err == nil && len(nodeStats) > 0 {
-						exists = true
-					}
-					nodeExistsMap[node] = exists
-				}
-				if !exists {
-					delete(finalNodeMap, node)
-				}
-			}
-
-			if needUpdate {
-				var nodeList []NodeWithWeight
-				for node, weight := range finalNodeMap {
-					nodeList = append(nodeList, NodeWithWeight{node, weight})
-				}
-				sort.Slice(nodeList, func(i, j int) bool {
-					if nodeList[i].Weight != nodeList[j].Weight {
-						return nodeList[i].Weight > nodeList[j].Weight
-					}
-					return nodeList[i].Node < nodeList[j].Node
-				})
-
-				sortedNodes = make([]string, len(nodeList))
-				sortedWeights = make([]float64, len(nodeList))
-				for i, nw := range nodeList {
-					sortedNodes[i] = nw.Node
-					sortedWeights[i] = nw.Weight
-				}
-			} else {
-				sortedNodes = item.bestNodes
-				sortedWeights = item.bestWeights
+			// Keep the old weight until its relative change exceeds 10%.
+			if newWeight, exists := weights[node]; !exists || (oldWeight > 0 && math.Abs(newWeight-oldWeight)/oldWeight <= 0.1) {
+				weights[node] = oldWeight
 			}
 		}
 
-		if needUpdate {
-			s.StorePrefetchResult(group, config, item.target, item.isUDP, sortedNodes, sortedWeights)
-		}
+		names, sortedWeights := rankCandidates(target, weights, spreadTolerance)
+		if prefetchChanged(oldNodes, oldWeights, names, sortedWeights) {
+			s.StorePrefetchResult(group, config, target, active.IsUDP, names, sortedWeights)
 
-		prefetchCount++
-
-		nodeWeightPairs := make([]string, len(sortedNodes))
-		for i := range sortedNodes {
-			nodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", sortedNodes[i], sortedWeights[i])
-		}
-
-		if len(oldNodes) == 0 {
-			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (no old result)",
+			networkType := "tcp"
+			if active.IsUDP {
+				networkType = "udp"
+			}
+			nodeWeightPairs := make([]string, len(names))
+			for i, node := range names {
+				nodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", node, sortedWeights[i])
+			}
+			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s]",
 				group, networkType, target, strings.Join(nodeWeightPairs, ", "))
-		} else if needUpdate {
-			oldNodeWeightPairs := make([]string, len(oldNodes))
-			for i := range oldNodes {
-				oldNodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", oldNodes[i], oldWeights[i])
-			}
-			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (updated from old: [%s])",
-				group, networkType, target, strings.Join(nodeWeightPairs, ", "), strings.Join(oldNodeWeightPairs, ", "))
 		}
+		prefetchCount++
 	}
 
 	log.Infoln("[SmartStore] Prefetch completed for group [%s]: pre-calculated [%d] targets",
 		group, prefetchCount)
 	return prefetchCount
+}
+
+func prefetchChanged(oldNodes []string, oldWeights []float64, nodes []string, weights []float64) bool {
+	if len(oldNodes) != len(nodes) {
+		return true
+	}
+	for i, node := range nodes {
+		if node != oldNodes[i] || weights[i] != oldWeights[i] {
+			return true
+		}
+	}
+	return false
 }
 
 // RecordASNEvidence counts one more network observation of a target; the counters are
