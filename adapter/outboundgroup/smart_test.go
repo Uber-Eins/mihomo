@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,6 +56,188 @@ func TestSmartDialFailure(t *testing.T) {
 		defer cancel()
 		cancelParent()
 		require.NoError(t, smartDialFailure(dialCtx, dialErr, floor))
+	})
+}
+
+func TestSmartHedgeDelay(t *testing.T) {
+	require.Equal(t, time.Second, smartHedgeDelay(0))
+	require.Equal(t, 300*time.Millisecond, smartHedgeDelay(50))
+	require.Equal(t, 600*time.Millisecond, smartHedgeDelay(300))
+	require.Equal(t, 1500*time.Millisecond, smartHedgeDelay(900))
+}
+
+func TestHedgeStrike(t *testing.T) {
+	var strike hedgeStrike
+	strike = strike.add("primary")
+	require.Equal(t, hedgeStrike{primary: "primary", count: 1}, strike)
+	strike = strike.add("primary")
+	require.Equal(t, 2, strike.count)
+	require.Zero(t, strike.add("primary"))
+	require.Equal(t, hedgeStrike{primary: "other", count: 1}, strike.add("other"))
+}
+
+type hedgeTestConn struct {
+	C.Conn
+	closed chan struct{}
+}
+
+func (c *hedgeTestConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+func awaitHedge[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for dial")
+		var zero T
+		return zero
+	}
+}
+
+func TestHedgedDialContext(t *testing.T) {
+	const delay = 15 * time.Millisecond
+	dialErr := errors.New("dial failed")
+
+	t.Run("slow primary loses without a failure charge", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		primaryStart := make(chan time.Time, 1)
+		backupStart := make(chan time.Time, 1)
+		type failure struct{ ctxErr, charge error }
+		lost := make(chan failure, 1)
+		res, primaryPending := hedgedDialContext(ctx, 2, func(i int) (time.Duration, time.Duration) {
+			return time.Duration(i+1) * time.Second, delay
+		}, func(ctx context.Context, i int, start time.Time) (C.Conn, int64, error) {
+			deadline, _ := ctx.Deadline()
+			if deadline.Sub(start) < time.Duration(i+1)*time.Second {
+				return nil, 0, errors.New("dial deadline started too early")
+			}
+			if i == 0 {
+				primaryStart <- start
+				<-ctx.Done()
+				lost <- failure{ctx.Err(), smartDialFailure(ctx, dialErr, time.Since(start).Milliseconds())}
+				return nil, 0, dialErr
+			}
+			backupStart <- start
+			return &hedgeTestConn{}, 0, nil
+		})
+		require.NoError(t, res.error)
+		require.Equal(t, 1, res.proxyIndex)
+		require.True(t, primaryPending)
+		require.GreaterOrEqual(t, awaitHedge(t, ctx, backupStart).Sub(awaitHedge(t, ctx, primaryStart)), delay)
+		failureResult := awaitHedge(t, ctx, lost)
+		require.ErrorIs(t, failureResult.ctxErr, context.Canceled)
+		require.NoError(t, failureResult.charge)
+	})
+
+	t.Run("failure starts the next node without waiting", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		res, primaryPending := hedgedDialContext(ctx, 2, func(int) (time.Duration, time.Duration) {
+			return time.Second, time.Hour
+		}, func(_ context.Context, i int, _ time.Time) (C.Conn, int64, error) {
+			if i == 0 {
+				return nil, 0, dialErr
+			}
+			return &hedgeTestConn{}, 0, nil
+		})
+		require.NoError(t, res.error)
+		require.Equal(t, 1, res.proxyIndex)
+		require.False(t, primaryPending)
+	})
+
+	t.Run("at most three dials in flight", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		started := make(chan int, 5)
+		failPrimary := make(chan struct{})
+		result := make(chan dialResult, 1)
+		go func() {
+			res, _ := hedgedDialContext(ctx, 5, func(int) (time.Duration, time.Duration) {
+				return time.Second, delay
+			}, func(ctx context.Context, i int, _ time.Time) (C.Conn, int64, error) {
+				started <- i
+				switch i {
+				case 0:
+					select {
+					case <-failPrimary:
+						return nil, 0, dialErr
+					case <-ctx.Done():
+					}
+				case 3:
+					return &hedgeTestConn{}, 0, nil
+				default:
+					<-ctx.Done()
+				}
+				return nil, 0, ctx.Err()
+			})
+			result <- res
+		}()
+		first := []int{awaitHedge(t, ctx, started), awaitHedge(t, ctx, started), awaitHedge(t, ctx, started)}
+		require.ElementsMatch(t, []int{0, 1, 2}, first)
+		select {
+		case i := <-started:
+			t.Fatalf("node %d started with three dials still in flight", i)
+		case <-time.After(3 * delay):
+		}
+		close(failPrimary)
+		res := awaitHedge(t, ctx, result)
+		require.NoError(t, res.error)
+		require.Equal(t, 3, res.proxyIndex)
+	})
+
+	t.Run("late success is closed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		late := &hedgeTestConn{closed: make(chan struct{})}
+		winner := &hedgeTestConn{closed: make(chan struct{})}
+		res, _ := hedgedDialContext(ctx, 2, func(int) (time.Duration, time.Duration) {
+			return time.Second, delay
+		}, func(ctx context.Context, i int, _ time.Time) (C.Conn, int64, error) {
+			if i == 0 {
+				<-ctx.Done()
+				return late, 0, nil
+			}
+			return winner, 0, nil
+		})
+		require.NoError(t, res.error)
+		require.Same(t, winner, res.conn)
+		awaitHedge(t, ctx, late.closed)
+		select {
+		case <-winner.closed:
+			t.Fatal("winner was closed")
+		default:
+		}
+	})
+
+	t.Run("stop retry cancels the race", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		canceled := make(chan error, 1)
+		started := make(chan int, 3)
+		res, _ := hedgedDialContext(ctx, 3, func(i int) (time.Duration, time.Duration) {
+			if i == 0 {
+				return time.Second, delay
+			}
+			return time.Second, time.Hour
+		}, func(ctx context.Context, i int, _ time.Time) (C.Conn, int64, error) {
+			started <- i
+			if i == 0 {
+				<-ctx.Done()
+				canceled <- ctx.Err()
+				return nil, 0, ctx.Err()
+			}
+			return nil, 0, resolver.ErrIPNotFound
+		})
+		require.ErrorIs(t, res.error, resolver.ErrIPNotFound)
+		require.Equal(t, 1, res.proxyIndex)
+		require.ErrorIs(t, awaitHedge(t, ctx, canceled), context.Canceled)
+		require.ElementsMatch(t, []int{0, 1}, []int{awaitHedge(t, ctx, started), awaitHedge(t, ctx, started)})
+		require.Empty(t, started)
 	})
 }
 

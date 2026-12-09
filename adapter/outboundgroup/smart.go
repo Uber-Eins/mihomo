@@ -58,6 +58,7 @@ const (
 	maxSelected = 10
 
 	deterministicDialPrefix = 3
+	maxHedgedDials          = 3
 	parallelDials           = 5
 	connectThreshold        = 5.0
 	minSmartDialTimeout     = 2 * time.Second
@@ -138,6 +139,7 @@ type Smart struct {
 	bulkFreshPrior xsync.Map[string, smart.BulkRate]
 
 	freshNodesGroup singleflight.Group[nodeResult]
+	hedgeStrikes    xsync.Map[string, hedgeStrike]
 
 	ruleCountCache    xsync.Map[string, int]
 	geoSiteCountCache xsync.Map[string, int]
@@ -160,6 +162,11 @@ type dialResult struct {
 	conn        C.Conn
 	connectTime int64
 	error       error
+}
+
+type hedgeStrike struct {
+	primary string
+	count   int
 }
 
 type priorityRule struct {
@@ -261,13 +268,67 @@ func (s *Smart) GetConfigFilename() string {
 }
 
 func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	getBatch := func(proxies []C.Proxy, i int, pinned bool) ([]C.Proxy, time.Duration) {
-		begin, end := smartDialBatchBounds(len(proxies), i, pinned)
-		if begin == end {
-			return nil, 0
+	proxies, pinned, keepPin := s.selectProxies(metadata, s.GetProxies(true))
+	key := s.unwrapKey(metadata)
+	wrap := func(c C.Conn, p C.Proxy, connectTime int64, slowPrimary string) C.Conn {
+		shouldAdopt := func() bool {
+			if keepPin {
+				return false
+			}
+			if slowPrimary == "" {
+				s.hedgeStrikes.Delete(key)
+				return true
+			}
+			return s.recordHedgeStrike(key, slowPrimary)
 		}
+		return s.WrapConnWithMetric(c, p, metadata, connectTime, shouldAdopt, keepPin || slowPrimary != "")
+	}
 
-		batch := proxies[begin:end]
+	var finalErr error
+	iteration := 0
+	if pinned || len(proxies) > 1 {
+		limit := deterministicDialPrefix
+		if pinned {
+			limit = maxRetries
+		}
+		if limit > len(proxies) {
+			limit = len(proxies)
+		}
+		if limit > 0 {
+			res, primaryPending := hedgedDialContext(ctx, limit, func(i int) (time.Duration, time.Duration) {
+				history := s.getHistoryConnectStats(metadata, proxies[i])
+				return smartDialTimeout(history, C.DefaultTCPTimeout), smartHedgeDelay(history)
+			}, func(ctx context.Context, i int, start time.Time) (C.Conn, int64, error) {
+				return s.singleDialContext(ctx, proxies[i], metadata, start)
+			})
+			if res.error == nil {
+				var slowPrimary string
+				if pinned && res.proxyIndex != 0 && primaryPending {
+					slowPrimary = proxies[0].Name()
+				}
+				return wrap(res.conn, proxies[res.proxyIndex], res.connectTime, slowPrimary), nil
+			}
+			if tunnel.ShouldStopRetry(res.error) {
+				return nil, res.error
+			}
+			finalErr = res.error
+		}
+		iteration = deterministicDialPrefix
+	}
+
+	for ; !pinned && len(proxies) > 0 && iteration < maxRetries; iteration++ {
+		batch := proxies
+		if len(proxies) > 1 {
+			begin := deterministicDialPrefix + (iteration-deterministicDialPrefix)*parallelDials
+			if begin >= len(proxies) {
+				break
+			}
+			end := begin + parallelDials
+			if end > len(proxies) {
+				end = len(proxies)
+			}
+			batch = proxies[begin:end]
+		}
 		var timeout time.Duration
 		for _, p := range batch {
 			if t := s.dialTimeout(metadata, p, C.DefaultTCPTimeout); t > timeout {
@@ -275,46 +336,27 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 			}
 		}
 
-		return batch, timeout
+		// start before the timer so a fired deadline always measures at least the timeout
+		start := time.Now()
+		ctxDial, cancel := context.WithTimeout(ctx, timeout)
+		p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
+		cancel()
+		if err == nil {
+			return wrap(c, p, connectTime, ""), nil
+		}
+		if tunnel.ShouldStopRetry(err) {
+			return nil, err
+		}
+		finalErr = err
 	}
 
-	tryDial := func(proxies []C.Proxy, pinned bool, keepPin bool) (C.Conn, error) {
-		var finalErr error
-		for i := 0; i < maxRetries; i++ {
-			batch, timeout := getBatch(proxies, i, pinned)
-			if len(batch) == 0 {
-				break
-			}
-
-			// start before the timer so a fired deadline always measures at least the timeout
-			start := time.Now()
-			ctxDial, cancel := context.WithTimeout(ctx, timeout)
-			p, c, connectTime, err := s.ParallelDialContext(ctxDial, batch, metadata, start, s.singleDialContext)
-			cancel()
-
-			if err != nil {
-				if tunnel.ShouldStopRetry(err) {
-					return nil, err
-				}
-				finalErr = err
-			} else {
-				return s.WrapConnWithMetric(c, p, metadata, connectTime, keepPin), nil
-			}
-		}
-
-		// a soft skip only tried fallbacks, their failure says nothing about the pinned node
-		if !keepPin {
-			s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
-		}
-
-		s.groupDialFailed(proxies, finalErr)
-
-		return nil, finalErr
+	// a soft skip only tried fallbacks, their failure says nothing about the pinned node
+	if !keepPin {
+		s.hedgeStrikes.Delete(key)
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
 	}
-
-	proxies, pinned, keepPin := s.selectProxies(metadata, s.GetProxies(true))
-
-	return tryDial(proxies, pinned, keepPin)
+	s.groupDialFailed(proxies, finalErr)
+	return nil, finalErr
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
@@ -375,6 +417,105 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	s.groupDialFailed(proxies, finalErr)
 
 	return nil, finalErr
+}
+
+func hedgedDialContext(ctx context.Context, count int, timing func(int) (timeout, hedgeDelay time.Duration), dial func(context.Context, int, time.Time) (C.Conn, int64, error)) (result dialResult, primaryPending bool) {
+	childCtx, cancel := context.WithCancel(ctx)
+	results := make(chan dialResult, count)
+	var timer *time.Timer
+	var delay <-chan time.Time
+	next, pending := 0, 0
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		// let the parent's deadline reach the children before canceling the race
+		if ctx.Err() != nil {
+			<-childCtx.Done()
+		}
+		cancel()
+		if pending > 0 {
+			go func() {
+				for i := 0; i < pending; i++ {
+					if r := <-results; r.conn != nil {
+						_ = r.conn.Close()
+					}
+				}
+			}()
+		}
+	}()
+
+	startDial := func() {
+		if next == count || ctx.Err() != nil {
+			return
+		}
+		i := next
+		next++
+		pending++
+		timeout, hedgeDelay := timing(i)
+		start := time.Now()
+		dialCtx, cancelDial := context.WithTimeout(childCtx, timeout)
+		go func() {
+			defer cancelDial()
+			c, connectTime, err := dial(dialCtx, i, start)
+			results <- dialResult{proxyIndex: i, conn: c, connectTime: connectTime, error: err}
+		}()
+
+		if timer != nil {
+			timer.Stop()
+		}
+		delay = nil
+		if next < count && pending < maxHedgedDials {
+			timer = time.NewTimer(time.Until(start.Add(hedgeDelay)))
+			delay = timer.C
+		}
+	}
+
+	primaryPending = true
+	var finalErr error
+	startDial()
+	for pending > 0 {
+		var res dialResult
+		select {
+		case <-ctx.Done():
+			return dialResult{error: ctx.Err()}, false
+		case res = <-results:
+		case <-delay:
+			// check for a result already waiting before launching another dial
+			select {
+			case res = <-results:
+			default:
+				startDial()
+				continue
+			}
+		}
+		pending--
+		if res.error == nil || tunnel.ShouldStopRetry(res.error) {
+			return res, primaryPending
+		}
+		if res.proxyIndex == 0 {
+			primaryPending = false
+		}
+		finalErr = res.error
+		startDial()
+	}
+	if ctx.Err() != nil {
+		finalErr = ctx.Err()
+	}
+	return dialResult{error: finalErr}, false
+}
+
+func smartHedgeDelay(historyConnectTime int64) time.Duration {
+	switch {
+	case historyConnectTime <= 0:
+		return time.Second
+	case historyConnectTime <= 150:
+		return 300 * time.Millisecond
+	case historyConnectTime >= 750:
+		return 1500 * time.Millisecond
+	default:
+		return time.Duration(historyConnectTime*2) * time.Millisecond
+	}
 }
 
 // ref: component/dialer/dialer.go parallelDialContext
@@ -510,36 +651,32 @@ func (s *Smart) groupDialFailed(proxies []C.Proxy, err error) {
 	}
 }
 
-// smartDialBatchBounds returns the dial batch of one iteration, a pinned target is
-// dialed one node at a time so it cannot end up on a second exit.
-func smartDialBatchBounds(total, iteration int, pinned bool) (begin, end int) {
-	if total <= 0 {
-		return 0, 0
+func (s *Smart) recordHedgeStrike(key, primary string) bool {
+	pinned, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key)
+	if len(pinned) == 0 || pinned[0] != primary {
+		return false
 	}
-	if pinned {
-		if iteration >= total {
-			return 0, 0
+	adopt := false
+	s.hedgeStrikes.Compute(key, func(strike hedgeStrike, _ bool) (hedgeStrike, xsync.ComputeOp) {
+		strike = strike.add(primary)
+		if strike.count == 0 {
+			adopt = true
+			return strike, xsync.DeleteOp
 		}
-		return iteration, iteration + 1
+		return strike, xsync.UpdateOp
+	})
+	return adopt
+}
+
+func (strike hedgeStrike) add(primary string) hedgeStrike {
+	if strike.primary != primary {
+		return hedgeStrike{primary: primary, count: 1}
 	}
-	if total == 1 {
-		return 0, 1
+	strike.count++
+	if strike.count == 3 {
+		return hedgeStrike{}
 	}
-	if iteration < deterministicDialPrefix {
-		if iteration >= total {
-			return 0, 0
-		}
-		return iteration, iteration + 1
-	}
-	begin = deterministicDialPrefix + (iteration-deterministicDialPrefix)*parallelDials
-	if begin >= total {
-		return 0, 0
-	}
-	end = begin + parallelDials
-	if end > total {
-		end = total
-	}
-	return begin, end
+	return strike
 }
 
 func (s *Smart) unwrapKey(metadata *C.Metadata) string {
@@ -568,6 +705,8 @@ func (s *Smart) adoptUnwrapWinner(metadata *C.Metadata, p C.Proxy) {
 	case len(existing) == 0:
 		s.store.StoreUnwrapResult(s.Name(), s.configName, key, []C.Proxy{p})
 	case existing[0] == p.Name():
+		// the pin stays: connections a hedge or a soft skip left on a backup keep running
+		return
 	default:
 		s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
 		s.store.StoreUnwrapResult(s.Name(), s.configName, key, []C.Proxy{p})
@@ -603,9 +742,9 @@ func (s *Smart) SupportUDP() bool {
 	return !s.disableUDP
 }
 
-func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, keepPin bool) C.Conn {
+func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, shouldAdopt func() bool, preservePinOnError bool) C.Conn {
 	finishDial := func() {
-		if !keepPin {
+		if shouldAdopt() {
 			s.adoptUnwrapWinner(metadata, proxy)
 		}
 		s.onDialSuccess()
@@ -652,8 +791,10 @@ func (s *Smart) WrapConnWithMetric(c C.Conn, proxy C.Proxy, metadata *C.Metadata
 			if tunnel.ShouldStopRetry(err) || errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if !keepPin {
-				s.store.DeleteUnwrapResult(s.Name(), s.configName, s.unwrapKey(metadata))
+			if !preservePinOnError {
+				key := s.unwrapKey(metadata)
+				s.hedgeStrikes.Delete(key)
+				s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
 			}
 			go s.recordConnectionStats(metadata.Clone(), proxy, connectTime, 0, 0, 0, 0, 0, 0, 0, nil, nil, err)
 		})
@@ -870,9 +1011,13 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 		}
 	}
 
-	// a pinned candidate list is used as is, it is not padded from the rest, unless all of it is slow
+	// a pinned candidate list is used as is, unless all of it is slow; a tcp pin gets backups
+	// up to the hedge width, they are only dialed when the pinned node is slow
 	if weights == nil && len(selected) > 0 {
-		return append(selected, slowTail...), softSkipped
+		if isUDP || len(selected) >= maxHedgedDials {
+			return append(selected, slowTail...), softSkipped
+		}
+		minCount = maxHedgedDials
 	}
 
 	if len(selected)+len(slowTail) >= len(all) {
@@ -1025,9 +1170,8 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	return selected, softSkipped
 }
 
-// selectProxies returns the nodes to dial and whether the target is already pinned to
-// one node: a pinned target is dialed node by node, an unpinned one may race on its
-// first dial, which is the only moment a key can show more than one exit.
+// selectProxies returns the nodes to dial, whether the target is pinned, and whether
+// a soft skip should preserve the pin.
 func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Proxy, bool, bool) {
 	asnNumber := s.getASNCode(metadata)
 	dstIP := ""
@@ -1137,6 +1281,9 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 	}
 
 	filtered, softSkipped := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
+	if pinned && !isUDP && !softSkipped && (len(filtered) == 0 || filtered[0].Name() != resultNames[0]) {
+		pinned = false
+	}
 	return filtered, pinned, pinned && softSkipped
 }
 
@@ -1773,6 +1920,9 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		// only a pin on the degraded node goes, a fallback's trouble leaves the pin alone
 		key := s.unwrapKey(metadata)
 		if pinned, _ := s.store.GetUnwrapResult(s.Name(), s.configName, key); len(pinned) > 0 && pinned[0] == proxyName {
+			if !isUDP {
+				s.hedgeStrikes.Delete(key)
+			}
 			s.store.DeleteUnwrapResult(s.Name(), s.configName, key)
 		}
 	}
