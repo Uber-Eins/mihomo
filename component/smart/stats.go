@@ -458,7 +458,7 @@ func (s *Store) GetNodeWeightRankingCache(group, config string) (NodeRank, error
 	return NodeRank{}, nil
 }
 
-func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.Proxy) (NodeRank, error) {
+func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.Proxy, slowForTarget func(string) map[string]bool) (NodeRank, error) {
 	if len(proxies) == 0 {
 		return NodeRank{}, fmt.Errorf("no proxies provided")
 	}
@@ -491,6 +491,18 @@ func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.
 		if len(weights) < limit {
 			limit = len(weights)
 		}
+		var slow map[string]bool
+		if slowForTarget != nil {
+			slow = slowForTarget(ad.Target)
+		}
+		nonSlowAlive := 0
+		for name := range aliveNodes {
+			if !slow[name] {
+				nonSlowAlive++
+			}
+		}
+		normalRank := 0
+		slowRank := 0
 		for i := 0; i < limit; i++ {
 			node := nodes[i]
 			if _, ok := allNodes[node]; !ok {
@@ -499,11 +511,22 @@ func (s *Store) GetNodeWeightRanking(group, config, testUrl string, proxies []C.
 			if weights[i] < AllowedWeight {
 				continue // arranged candidate weights need not be descending
 			}
-			score := 1.0 / float64(i+1)
-			if score < 1e-4 {
-				break
+			var pos int
+			if slow[node] {
+				base := nonSlowAlive
+				if normalRank > base {
+					base = normalRank
+				}
+				pos = base + slowRank
+				slowRank++
+			} else {
+				pos = normalRank
+				normalRank++
 			}
-			nodeScores[node] += score
+			score := 1.0 / float64(pos+1)
+			if score >= 1e-4 {
+				nodeScores[node] += score
+			}
 		}
 	}
 
@@ -593,7 +616,7 @@ func (s *Store) StoreNodeWeightRanking(group, config string, ranking NodeRank) {
 	})
 }
 
-func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool, spreadTolerance int) ([]string, []float64, error) {
+func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool, spreadTolerance int, slow map[string]bool) ([]string, []float64, error) {
 	if target == "" {
 		return nil, nil, errors.New("empty target")
 	}
@@ -612,7 +635,7 @@ func (s *Store) GetBestProxyForTarget(group, config, target string, isUDP bool, 
 		return nil, nil, errors.New("no best node with enough weight")
 	}
 
-	names, sortedWeights := rankCandidates(target, weights, spreadTolerance)
+	names, sortedWeights := rankCandidates(target, weights, spreadTolerance, slow)
 	return names, sortedWeights, nil
 }
 
@@ -636,19 +659,30 @@ func targetWeights(stats map[string][]byte, isUDP bool) map[string]float64 {
 	return weights
 }
 
-func rankCandidates(target string, weights map[string]float64, spreadTolerance int) ([]string, []float64) {
-	nodes := make([]NodeWithWeight, 0, len(weights))
+func rankCandidates(target string, weights map[string]float64, spreadTolerance int, slow map[string]bool) ([]string, []float64) {
+	normal := make([]NodeWithWeight, 0, len(weights))
+	var demoted []NodeWithWeight
 	for node, weight := range weights {
-		nodes = append(nodes, NodeWithWeight{node, weight})
-	}
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Weight != nodes[j].Weight {
-			return nodes[i].Weight > nodes[j].Weight
+		nw := NodeWithWeight{node, weight}
+		if slow[node] {
+			demoted = append(demoted, nw)
+		} else {
+			normal = append(normal, nw)
 		}
-		return nodes[i].Node < nodes[j].Node
-	})
-	spreadCandidates(target, nodes, spreadTolerance)
+	}
+	sortDesc := func(list []NodeWithWeight) {
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].Weight != list[j].Weight {
+				return list[i].Weight > list[j].Weight
+			}
+			return list[i].Node < list[j].Node
+		})
+	}
+	sortDesc(normal)
+	SpreadCandidates(target, normal, spreadTolerance)
+	sortDesc(demoted)
 
+	nodes := append(normal, demoted...)
 	names := make([]string, len(nodes))
 	sortedWeights := make([]float64, len(nodes))
 	for i, nw := range nodes {
@@ -728,7 +762,7 @@ func activeTargetsFrom(allStats map[string]map[string][]byte, limit int) []Activ
 	return sorted
 }
 
-func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool, spreadTolerance int) int {
+func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool, spreadTolerance int, slowForTarget func(string) map[string]bool) int {
 	log.Debugln("[SmartStore] Executing target pre-calculation for policy group [%s]", group)
 
 	if len(proxyMap) == 0 {
@@ -772,7 +806,11 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool, spre
 			}
 		}
 
-		names, sortedWeights := rankCandidates(target, weights, spreadTolerance)
+		var slow map[string]bool
+		if slowForTarget != nil {
+			slow = slowForTarget(target)
+		}
+		names, sortedWeights := rankCandidates(target, weights, spreadTolerance, slow)
 		if prefetchChanged(oldNodes, oldWeights, names, sortedWeights) {
 			s.StorePrefetchResult(group, config, target, active.IsUDP, names, sortedWeights)
 

@@ -1,6 +1,7 @@
 package smart
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,7 +11,7 @@ func TestSpreadCandidates(t *testing.T) {
 	base := []NodeWithWeight{{"node-a", 1.00}, {"node-b", 0.96}, {"node-c", 0.86}, {"node-d", 0.84}}
 	spread := func(target string, tolerance int) []NodeWithWeight {
 		got := append([]NodeWithWeight(nil), base...)
-		spreadCandidates(target, got, tolerance)
+		SpreadCandidates(target, got, tolerance)
 		return got
 	}
 
@@ -31,7 +32,7 @@ func TestSpreadCandidates(t *testing.T) {
 	low := []NodeWithWeight{{"node-a", 0.45}, {"node-b", 0.39}, {"node-c", 0.38}}
 	for _, target := range []string{"site-1", "site-2", "site-3", "site-4"} {
 		got := append([]NodeWithWeight(nil), low...)
-		spreadCandidates(target, got, 30)
+		SpreadCandidates(target, got, 30)
 		require.Equal(t, low, got)
 	}
 }
@@ -67,4 +68,83 @@ func TestBulkRatePeakAndFade(t *testing.T) {
 	legacy := BulkRate{Rate: 5000, Samples: 4}
 	require.False(t, legacy.Known())
 	require.Equal(t, 300.0, legacy.Add(300, t0).Rate)
+}
+
+func TestDelayWeightSpread(t *testing.T) {
+	base := []NodeWithWeight{
+		{"hkt-70", DelayWeight(70)},
+		{"hkt-80", DelayWeight(80)},
+		{"jp-120", DelayWeight(120)},
+		{"sg-150", DelayWeight(150)},
+		{"far-500", DelayWeight(500)},
+	}
+	primary := map[string]bool{}
+	for _, target := range []string{"site-1", "site-2", "site-3", "site-4", "site-5", "site-6", "site-7", "site-8"} {
+		got := append([]NodeWithWeight(nil), base...)
+		SpreadCandidates(target, got, 15)
+		require.Equal(t, "far-500", got[4].Node)
+		primary[got[0].Node] = true
+	}
+	require.Greater(t, len(primary), 1)
+
+	kept := append([]NodeWithWeight(nil), base...)
+	SpreadCandidates("site-1", kept, 0)
+	require.Equal(t, base, kept)
+}
+
+func TestRankCandidatesSlowDemotionBeforeSpread(t *testing.T) {
+	weights := map[string]float64{
+		"slow-hkt": 1.00,
+		"fast-sg1": 0.70,
+		"fast-sg2": 0.65,
+	}
+	slow := map[string]bool{"slow-hkt": true}
+
+	primary := map[string]bool{}
+	for _, target := range []string{"site-1", "site-2", "site-3", "site-4", "site-5", "site-6", "site-7", "site-8"} {
+		names, rankedWeights := rankCandidates(target, weights, 15, slow)
+		require.ElementsMatch(t, []string{"fast-sg1", "fast-sg2"}, names[:2])
+		require.Equal(t, "slow-hkt", names[2])
+		require.Equal(t, 1.00, rankedWeights[2])
+		primary[names[0]] = true
+	}
+	require.Greater(t, len(primary), 1)
+}
+
+func TestScanBulkRatesCrossTargetPrior(t *testing.T) {
+	const t0 = int64(1_765_000_000)
+	marshal := func(r BulkRate) []byte {
+		b, err := json.Marshal(r)
+		require.NoError(t, err)
+		return b
+	}
+
+	// 1 sample on a single target is not yet Known
+	single := map[string]map[string][]byte{
+		"site-a": {"node-a": marshal(BulkRate{Rate: 4000, Samples: 1, Updated: t0})},
+	}
+	targets, priors := scanBulkRatesFrom(single, t0)
+	require.Empty(t, targets)
+	require.EqualValues(t, 1, priors["node-a"].Samples)
+	require.False(t, priors["node-a"].Known())
+
+	// 2 targets with 1 sample each combine into a Known prior; legacy without Updated is ignored
+	cross := map[string]map[string][]byte{
+		"site-a": {
+			"node-a":      marshal(BulkRate{Rate: 4000, Samples: 1, Updated: t0}),
+			"node-b":      marshal(BulkRate{Rate: 2500, Samples: 1, Updated: t0}),
+			"node-legacy": marshal(BulkRate{Rate: 9000, Samples: 5}),
+		},
+		"site-b": {
+			"node-a": marshal(BulkRate{Rate: 6000, Samples: 1, Updated: t0}),
+		},
+	}
+	targets, priors = scanBulkRatesFrom(cross, t0)
+	require.Empty(t, targets)
+	require.True(t, priors["node-a"].Known())
+	require.EqualValues(t, 2, priors["node-a"].Samples)
+	require.Equal(t, 6000.0, priors["node-a"].Rate)
+	require.False(t, priors["node-b"].Known())
+	_, hasLegacy := priors["node-legacy"]
+	require.False(t, hasLegacy)
 }

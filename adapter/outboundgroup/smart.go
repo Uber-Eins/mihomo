@@ -133,6 +133,7 @@ type Smart struct {
 
 	// measured download rates: the snapshot is rescanned from the store, the fresh
 	// maps take every new sample at once and win over the snapshot
+	bulkScanAt     atomic.Int64
 	bulkTargets    atomic.Pointer[map[string]map[string]smart.BulkRate]
 	bulkPriors     atomic.Pointer[map[string]smart.BulkRate]
 	bulkFresh      xsync.Map[string, smart.BulkRate]
@@ -1080,21 +1081,50 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	}
 
 	filtered := make([]keyedProxy, 0, len(all))
+	var slowPad []keyedProxy
 	for _, kp := range ranked {
 		if padEligible(kp.proxy) {
-			filtered = append(filtered, kp)
+			if slow[kp.proxy.Name()] {
+				slowPad = append(slowPad, kp)
+			} else {
+				filtered = append(filtered, kp)
+			}
 		}
 	}
 
 	sort.SliceStable(filtered, func(i, j int) bool { return less(filtered[i].key, filtered[j].key) })
+	if len(slowPad) > 1 {
+		sort.SliceStable(slowPad, func(i, j int) bool { return less(slowPad[i].key, slowPad[j].key) })
+	}
+	for _, kp := range slowPad {
+		slowTail = append(slowTail, kp.proxy)
+	}
+
+	if s.spreadTolerance > 0 && len(filtered) >= 2 && !filtered[0].key.suspected {
+		tierCap := 0
+		baseFactor := filtered[0].key.factor
+		for tierCap < len(filtered) && !filtered[tierCap].key.suspected && filtered[tierCap].key.factor == baseFactor {
+			tierCap++
+		}
+		if tierCap >= 2 {
+			byName := make(map[string]keyedProxy, tierCap)
+			cands := make([]smart.NodeWithWeight, tierCap)
+			for i := 0; i < tierCap; i++ {
+				name := filtered[i].proxy.Name()
+				byName[name] = filtered[i]
+				cands[i] = smart.NodeWithWeight{Node: name, Weight: smart.DelayWeight(filtered[i].key.delay)}
+			}
+			sort.SliceStable(cands, func(i, j int) bool { return cands[i].Weight > cands[j].Weight })
+			smart.SpreadCandidates(metadata.SmartTarget, cands, s.spreadTolerance)
+			for i, c := range cands {
+				filtered[i] = byName[c.Node]
+			}
+		}
+	}
 
 	for _, kp := range filtered {
 		if len(selected) >= minCount {
 			break
-		}
-		if slow[kp.proxy.Name()] {
-			slowTail = append(slowTail, kp.proxy)
-			continue
 		}
 		selected = append(selected, kp.proxy)
 	}
@@ -1207,20 +1237,35 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		}
 	}
 
+	smartTarget := metadata.SmartTarget
 	computeFreshNodes := func(isUDP bool) ([]string, []float64) {
-		if proxiesName, weights := s.store.GetPrefetchResult(s.Name(), s.configName, metadata.SmartTarget, isUDP); len(proxiesName) > 0 {
+		if proxiesName, weights := s.store.GetPrefetchResult(s.Name(), s.configName, smartTarget, isUDP); len(proxiesName) > 0 {
 			return proxiesName, weights
 		}
-		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, metadata.SmartTarget, isUDP, s.spreadTolerance); err == nil && len(proxiesName) > 0 {
+		var slow map[string]bool
+		if s.speedAware() {
+			blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
+			usable := make([]C.Proxy, 0, len(proxies))
+			for _, p := range proxies {
+				if !blockedNodes[p.Name()] && p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) {
+					usable = append(usable, p)
+				}
+			}
+			if len(usable) == 0 {
+				usable = proxies
+			}
+			slow = s.slowNodes(smartTarget, usable)
+		}
+		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, smartTarget, isUDP, s.spreadTolerance, slow); err == nil && len(proxiesName) > 0 {
 			return proxiesName, weights
 		}
 		return nil, nil
 	}
 
 	computeFreshSingleFlight := func(isUDP bool) ([]string, []float64) {
-		sfKey := metadata.SmartTarget + "|t"
+		sfKey := smartTarget + "|t"
 		if isUDP {
-			sfKey = metadata.SmartTarget + "|u"
+			sfKey = smartTarget + "|u"
 		}
 		res, _, _ := s.freshNodesGroup.Do(sfKey, func() (nodeResult, error) {
 			names, weights := computeFreshNodes(isUDP)
@@ -1230,37 +1275,75 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 	}
 
 	// asynchronously update expired cache (stale-while-revalidate)
-	refreshUnwrapCache := func(isUDP bool) {
-		names, _ := computeFreshSingleFlight(isUDP)
-		if len(names) == 0 {
-			return
-		}
+	refreshUnwrapCache := func(isUDP bool, smartTarget, wildcardTarget, lookupTarget string, extraTargets []string) {
+		names, weights := computeFreshSingleFlight(isUDP)
 		allProxies := s.GetProxies(true)
-		nameSet := make(map[string]bool, len(names))
-		for _, name := range names {
-			nameSet[name] = true
-		}
-		proxyByName := make(map[string]C.Proxy, len(names))
+		blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
+		wtFailNodes, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, lookupTarget, int(s.hostFailLimit.Load()), extraTargets...)
+
+		proxyByName := make(map[string]C.Proxy, len(allProxies))
+		usable := make([]C.Proxy, 0, len(allProxies))
 		for _, p := range allProxies {
-			if name := p.Name(); nameSet[name] {
-				proxyByName[name] = p
+			name := p.Name()
+			proxyByName[name] = p
+			if !blockedNodes[name] && p.AliveForTestUrl(s.testUrl) && (!isUDP || p.SupportUDP()) {
+				usable = append(usable, p)
 			}
 		}
+
 		resultProxies := make([]C.Proxy, 0, len(names))
-		for _, name := range names {
-			if p, ok := proxyByName[name]; ok {
-				resultProxies = append(resultProxies, p)
+		for i, name := range names {
+			p := proxyByName[name]
+			if p == nil || blockedNodes[name] || !p.AliveForTestUrl(s.testUrl) || (isUDP && !p.SupportUDP()) {
+				continue
+			}
+			if weights != nil && i < len(weights) && weights[i] < smart.AllowedWeight {
+				continue
+			}
+			if wtFailNodes[name] != 0 && (!wtBlocked || wtFailNodes[name] == 1) {
+				continue
+			}
+			if s.exitWatch.Suspected(wildcardTarget, name) {
+				continue
+			}
+			resultProxies = append(resultProxies, p)
+		}
+
+		if s.speedAware() && len(resultProxies) > 0 {
+			seen := make(map[string]bool, len(usable))
+			for _, p := range usable {
+				seen[p.Name()] = true
+			}
+			for _, p := range resultProxies {
+				if !seen[p.Name()] {
+					usable = append(usable, p)
+					seen[p.Name()] = true
+				}
+			}
+			if slow := s.slowNodes(smartTarget, usable); len(slow) > 0 {
+				kept := resultProxies[:0]
+				for _, p := range resultProxies {
+					if !slow[p.Name()] {
+						kept = append(kept, p)
+					}
+				}
+				resultProxies = kept
 			}
 		}
+
+		unwrapKey := smart.NetScopedTarget(smartTarget, isUDP)
 		if len(resultProxies) > 0 {
-			s.store.StoreUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(metadata.SmartTarget, isUDP), resultProxies)
+			s.store.StoreUnwrapResult(s.Name(), s.configName, unwrapKey, resultProxies)
+		} else {
+			s.store.DeleteUnwrapResult(s.Name(), s.configName, unwrapKey)
 		}
 	}
 
 	trySelector := func(isUDP bool) ([]string, []float64, bool) {
-		if proxiesName, expired := s.store.GetUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(metadata.SmartTarget, isUDP)); len(proxiesName) > 0 {
+		if proxiesName, expired := s.store.GetUnwrapResult(s.Name(), s.configName, smart.NetScopedTarget(smartTarget, isUDP)); len(proxiesName) > 0 {
 			if expired {
-				go refreshUnwrapCache(isUDP)
+				lookupTarget, extraTargets := failLookupTargets(metadata, isUDP)
+				go refreshUnwrapCache(isUDP, smartTarget, wildcardTarget, lookupTarget, extraTargets)
 			}
 			return proxiesName, nil, true
 		}
@@ -1852,8 +1935,9 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	if maxDownloadRateKB > atomicRecord.MaxDownloadRate() {
 		atomicRecord.SetMaxDownloadRate(maxDownloadRateKB)
 	}
+	var updatedBulk smart.BulkRate
 	if bulkSample > 0 {
-		s.noteBulkRate(target, proxyName, atomicRecord.AddBulkDownloadSample(bulkSample, now))
+		updatedBulk = atomicRecord.AddBulkDownloadSample(bulkSample, now)
 	}
 
 	// the model and the collected data only see judged windows
@@ -1928,6 +2012,9 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	}
 
 	s.saveStatsRecord(target, proxy, statsSnapshot)
+	if bulkSample > 0 {
+		s.noteBulkRate(target, proxyName, bulkSample, updatedBulk, now)
+	}
 
 	if s.collectData {
 		collectedWeight := adjWeight / priorityFactor
@@ -2053,6 +2140,7 @@ func (s *Smart) calcMADMetrics(delays []float64) (currentAnomaly bool, unstable 
 	const smallK = 3.5
 	const cvThreshold = 0.6
 	const minSamples = 3
+	const minCVSamples = 5
 	const SentinelThreshold = 0.5
 	const sentinel = float64(0xffff)
 
@@ -2152,11 +2240,15 @@ func (s *Smart) calcMADMetrics(delays []float64) (currentAnomaly bool, unstable 
 		currentAnomaly = last > threshold && delays[n-2] > threshold
 	}
 
-	if !unstable {
+	if !unstable && m >= minCVSamples {
 		unstable = robustCV >= cvThreshold
 	}
 
 	return currentAnomaly, unstable, threshold, calcGrade(threshold)
+}
+
+func isSharedNetworkBlip(flagged, evaluated int) bool {
+	return evaluated >= 2 && flagged*2 > evaluated
 }
 
 func (s *Smart) checkNodesStable() {
@@ -2165,9 +2257,24 @@ func (s *Smart) checkNodesStable() {
 	}
 
 	proxies := s.GetProxies(true)
-	nodesToBlock := make(map[string]*smart.NodeState, len(proxies))
-	now := time.Now().Unix()
-	blockedUntil := time.Now().Add(checkInterval + 2*time.Minute).Unix()
+	stateData, _ := s.store.GetNodeStates(s.Name(), s.configName)
+	prevStates := make(map[string]smart.NodeState, len(stateData))
+	for nodeName, raw := range stateData {
+		var st smart.NodeState
+		if json.Unmarshal(raw, &st) == nil {
+			prevStates[nodeName] = st
+		}
+	}
+
+	type nodeStabilityEval struct {
+		name        string
+		newGrade    int
+		shouldBlock bool
+		signals     string
+	}
+
+	evals := make([]nodeStabilityEval, 0, len(proxies))
+	flagged := 0
 
 	for _, p := range proxies {
 		if !p.AliveForTestUrl(s.testUrl) {
@@ -2188,34 +2295,61 @@ func (s *Smart) checkNodesStable() {
 		}
 
 		currentAnomaly, unstable, _, newGrade := s.calcMADMetrics(delays)
-
 		proxyName := p.Name()
+		prevGrade := prevStates[proxyName].ThresholdGrade
+		gradeWorsened := (prevGrade > 0 && newGrade > prevGrade) || (prevGrade <= 2 && newGrade > 2)
+		shouldBlock := currentAnomaly || unstable || gradeWorsened
+		if shouldBlock {
+			flagged++
+		}
+		evals = append(evals, nodeStabilityEval{
+			name:        proxyName,
+			newGrade:    newGrade,
+			shouldBlock: shouldBlock,
+			signals:     fmt.Sprintf("anomaly [%t], unstable [%t], grade [%d->%d]", currentAnomaly, unstable, prevGrade, newGrade),
+		})
+	}
+
+	sharedBlip := isSharedNetworkBlip(flagged, len(evals))
+	if sharedBlip {
+		log.Debugln("[Smart] Group [%s] stability check skipped new blocks: [%d/%d] nodes flagged (suspected shared network blip)",
+			s.Name(), flagged, len(evals))
+	}
+
+	nodesToUpdate := make(map[string]*smart.NodeState, len(evals))
+	now := time.Now().Unix()
+	blockedUntil := time.Now().Add(checkInterval + 2*time.Minute).Unix()
+
+	for _, ev := range evals {
 		var blockCopy *smart.NodeState
-		blockSignals := ""
-		s.store.UpdateNodeState(s.Name(), s.configName, proxyName, func(state *smart.NodeState) {
-			prevGrade := state.ThresholdGrade
+		unblocked := false
+		s.store.UpdateNodeState(s.Name(), s.configName, ev.name, func(state *smart.NodeState) {
 			state.LastChecked = now
-			if newGrade > 0 {
-				state.ThresholdGrade = newGrade
+			if ev.newGrade > 0 {
+				state.ThresholdGrade = ev.newGrade
 			}
 
-			gradeWorsened := (prevGrade > 0 && newGrade > prevGrade) || (prevGrade <= 2 && newGrade > 2)
-			if currentAnomaly || unstable || gradeWorsened {
+			if ev.shouldBlock && !sharedBlip {
 				state.BlockedUntil = blockedUntil
 				copied := *state
 				blockCopy = &copied
-				blockSignals = fmt.Sprintf("anomaly [%t], unstable [%t], grade [%d->%d]", currentAnomaly, unstable, prevGrade, newGrade)
+			} else if !ev.shouldBlock && state.BlockedUntil > 0 {
+				state.BlockedUntil = 0
+				unblocked = true
 			}
 		})
 		if blockCopy != nil {
-			nodesToBlock[proxyName] = blockCopy
+			nodesToUpdate[ev.name] = blockCopy
 			log.Debugln("[Smart] Node [%s] blocked for [%s] on target [%s] (%s)",
-				proxyName, (checkInterval + 2*time.Minute).String(), s.testUrl, blockSignals)
+				ev.name, (checkInterval + 2*time.Minute).String(), s.testUrl, ev.signals)
+		} else if unblocked {
+			nodesToUpdate[ev.name] = &smart.NodeState{}
+			log.Debugln("[Smart] Node [%s] recovered in stability check, unblocking", ev.name)
 		}
 	}
 
-	if len(nodesToBlock) > 0 {
-		s.store.UpdateBlockedNodesCache(s.Name(), s.configName, nodesToBlock)
+	if len(nodesToUpdate) > 0 {
+		s.store.UpdateBlockedNodesCache(s.Name(), s.configName, nodesToUpdate)
 	}
 }
 
@@ -2714,6 +2848,7 @@ func (s *Smart) refreshBulkRates() {
 	if targets == nil {
 		return
 	}
+	s.bulkScanAt.Store(scanAt)
 	s.bulkTargets.Store(&targets)
 	s.bulkPriors.Store(&priors)
 	// the scan already holds every sample before it; a sample of the same second may
@@ -2723,18 +2858,19 @@ func (s *Smart) refreshBulkRates() {
 	s.bulkFreshPrior.DeleteMatching(stale)
 }
 
-func (s *Smart) noteBulkRate(target, node string, rate smart.BulkRate) {
-	if !rate.Known() {
+func (s *Smart) noteBulkRate(target, node string, sampleKBs float64, rate smart.BulkRate, now int64) {
+	if rate.Samples <= 0 || rate.Updated <= 0 {
 		return
 	}
-	s.bulkFresh.Store(target+"\x00"+node, rate)
-	now := time.Now().Unix()
-	// two targets of a node can finish at once, keep the faster one
+	if rate.Known() {
+		s.bulkFresh.Store(target+"\x00"+node, rate)
+	}
+	// fold every sample across targets so a node with 1 sample on two targets becomes known immediately
 	s.bulkFreshPrior.Compute(node, func(prior smart.BulkRate, loaded bool) (smart.BulkRate, xsync.ComputeOp) {
-		if loaded && prior.At(now) >= rate.At(now) {
-			return prior, xsync.CancelOp
+		if !loaded {
+			return smart.BulkRate{Rate: sampleKBs, Samples: 1, Updated: now}, xsync.UpdateOp
 		}
-		return rate, xsync.UpdateOp
+		return prior.Add(sampleKBs, now), xsync.UpdateOp
 	})
 }
 
@@ -2748,16 +2884,26 @@ func (s *Smart) bulkRateFor(target, node string, now int64) (float64, bool) {
 			return rate.At(now), true
 		}
 	}
-	best, known := 0.0, false
-	if rate, ok := s.bulkFreshPrior.Load(node); ok {
-		best, known = rate.At(now), true
-	}
+	var prior smart.BulkRate
+	var hasPrior bool
 	if priors := s.bulkPriors.Load(); priors != nil {
-		if rate, ok := (*priors)[node]; ok {
-			best, known = math.Max(best, rate.At(now)), true
-		}
+		prior, hasPrior = (*priors)[node]
 	}
-	return best, known
+	fresh, hasFresh := s.bulkFreshPrior.Load(node)
+	known := (hasPrior && prior.Known()) ||
+		(hasFresh && fresh.Known()) ||
+		(hasPrior && hasFresh && fresh.Updated > s.bulkScanAt.Load())
+	if !known {
+		return 0, false
+	}
+	best := 0.0
+	if hasPrior {
+		best = prior.At(now)
+	}
+	if hasFresh {
+		best = math.Max(best, fresh.At(now))
+	}
+	return best, true
 }
 
 // slowNodes returns the nodes among the given ones measured below the expected speed.
@@ -2772,13 +2918,58 @@ func (s *Smart) slowNodes(target string, nodes []C.Proxy) map[string]bool {
 	return smart.SlowNodes(rates, s.minDownloadKBs, s.spreadTolerance > 0)
 }
 
+func (s *Smart) slowForTargetFunc(proxies []C.Proxy) func(string) map[string]bool {
+	if !s.speedAware() {
+		return nil
+	}
+	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
+	usable := make([]C.Proxy, 0, len(proxies))
+	for _, p := range proxies {
+		if !blockedNodes[p.Name()] && p.AliveForTestUrl(s.testUrl) {
+			usable = append(usable, p)
+		}
+	}
+	if len(usable) == 0 {
+		usable = proxies
+	}
+	return func(target string) map[string]bool {
+		return s.slowNodes(target, usable)
+	}
+}
+
 func (s *Smart) runPrefetch() {
 	proxies := s.GetProxies(true)
 	proxyMap := make(map[string]bool, len(proxies))
 	for _, proxy := range proxies {
 		proxyMap[proxy.Name()] = true
 	}
-	s.store.RunPrefetch(s.Name(), s.configName, proxyMap, s.spreadTolerance)
+	s.store.RunPrefetch(s.Name(), s.configName, proxyMap, s.spreadTolerance, s.slowForTargetFunc(proxies))
+}
+
+func rankingCacheNeedsRefresh(result []smart.NodeRankItem, cacheAge time.Duration, alive, blocked map[string]bool) bool {
+	if len(result) == 0 || cacheAge >= 30*time.Minute {
+		return true
+	}
+	rankedNodes := make(map[string]bool, len(result))
+	seenZeroWeight := false
+	for _, r := range result {
+		rankedNodes[r.Name] = true
+		usable := alive[r.Name] && !blocked[r.Name]
+		if r.Rank != smart.RankRarelyUsed && !usable {
+			return true
+		}
+		if r.Weight == 0 {
+			seenZeroWeight = true
+		} else if seenZeroWeight && usable {
+			return true
+		}
+	}
+	for name, isAlive := range alive {
+		if isAlive && !rankedNodes[name] {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Smart) updateNodeRanking() {
@@ -2787,51 +2978,22 @@ func (s *Smart) updateNodeRanking() {
 
 	if len(rankingWrapper.Result) > 0 {
 		now := time.Now().Unix()
-		lastUpdated := rankingWrapper.LastUpdated
-		cacheAge := time.Duration(now-lastUpdated) * time.Second
-
-		if cacheAge < 30*time.Minute {
-			rankedNodes := make(map[string]bool, len(rankingWrapper.Result))
-			for _, r := range rankingWrapper.Result {
-				rankedNodes[r.Name] = true
+		cacheAge := time.Duration(now-rankingWrapper.LastUpdated) * time.Second
+		alive := make(map[string]bool, len(proxies))
+		for _, p := range proxies {
+			if p.AliveForTestUrl(s.testUrl) {
+				alive[p.Name()] = true
 			}
-			hasUnrankedProxy := false
-			for _, p := range proxies {
-				if !rankedNodes[p.Name()] {
-					hasUnrankedProxy = true
-					break
-				}
-			}
-
-			if !hasUnrankedProxy {
-				if cacheAge <= 10*time.Minute {
-					return
-				}
-				proxyMap := make(map[string]C.Proxy, len(proxies))
-				for _, p := range proxies {
-					proxyMap[p.Name()] = p
-				}
-				hasDeadRankedNode := false
-				for _, r := range rankingWrapper.Result {
-					if r.Rank != smart.RankRarelyUsed {
-						if p, exists := proxyMap[r.Name]; exists {
-							if !p.AliveForTestUrl(s.testUrl) {
-								hasDeadRankedNode = true
-								break
-							}
-						}
-					}
-				}
-				if !hasDeadRankedNode {
-					return
-				}
-			}
+		}
+		blocked := s.store.GetBlockedNodes(s.Name(), s.configName)
+		if !rankingCacheNeedsRefresh(rankingWrapper.Result, cacheAge, alive, blocked) {
+			return
 		}
 	}
 
 	log.Debugln("[Smart] Starting node ranking update for policy group [%s]", s.Name())
 
-	rankingWrapper, err := s.store.GetNodeWeightRanking(s.Name(), s.configName, s.testUrl, proxies)
+	rankingWrapper, err := s.store.GetNodeWeightRanking(s.Name(), s.configName, s.testUrl, proxies, s.slowForTargetFunc(proxies))
 	if err != nil {
 		log.Warnln("[Smart] Failed to update node ranking: %v", err)
 		return

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
@@ -248,4 +249,122 @@ func TestBulkDownloadSample(t *testing.T) {
 	require.Zero(t, bulkDownloadSample(mib, 300, true))
 	require.InDelta(t, 1024.0/0.3, bulkDownloadSample(mib, 300, false), 1e-9)
 	require.Equal(t, 2048.0, bulkDownloadSample(2*mib, 1000, false))
+}
+
+func TestCalcMADMetrics(t *testing.T) {
+	s := &Smart{}
+	const sentinel = float64(0xffff)
+
+	anom, unstable, _, _ := s.calcMADMetrics([]float64{70, 121, 806})
+	require.False(t, anom)
+	require.False(t, unstable)
+
+	anom, unstable, _, _ = s.calcMADMetrics([]float64{70, 121, 175})
+	require.False(t, anom)
+	require.False(t, unstable)
+
+	anom, unstable, _, _ = s.calcMADMetrics([]float64{sentinel, 70, 2000})
+	require.False(t, anom)
+	require.False(t, unstable)
+
+	anom, unstable, _, _ = s.calcMADMetrics([]float64{50, 100, 180, 250, 400})
+	require.False(t, anom)
+	require.True(t, unstable)
+
+	anom, unstable, _, _ = s.calcMADMetrics([]float64{sentinel, 70, sentinel})
+	require.True(t, anom)
+	require.True(t, unstable)
+}
+
+func TestIsSharedNetworkBlip(t *testing.T) {
+	require.True(t, isSharedNetworkBlip(14, 19))
+	require.False(t, isSharedNetworkBlip(1, 3))
+	require.True(t, isSharedNetworkBlip(2, 3))
+	require.False(t, isSharedNetworkBlip(1, 2))
+	require.True(t, isSharedNetworkBlip(2, 2))
+	require.False(t, isSharedNetworkBlip(0, 0))
+}
+
+func TestRankingCacheNeedsRefresh(t *testing.T) {
+	items := []smart.NodeRankItem{
+		{Name: "A", Rank: smart.RankMostUsed, Weight: 100},
+		{Name: "B", Rank: smart.RankRarelyUsed, Weight: 0},
+		{Name: "C", Rank: smart.RankRarelyUsed, Weight: 80},
+	}
+
+	// Steady state: C is blocked/dead in the tail, age < 30m
+	require.False(t, rankingCacheNeedsRefresh(
+		items,
+		5*time.Minute,
+		map[string]bool{"A": true, "B": true, "C": true},
+		map[string]bool{"C": true},
+	))
+
+	// C recovered (alive and unblocked) behind zero-weight B -> refresh
+	require.True(t, rankingCacheNeedsRefresh(
+		items,
+		5*time.Minute,
+		map[string]bool{"A": true, "B": true, "C": true},
+		map[string]bool{},
+	))
+
+	// MostUsed node A became blocked -> refresh
+	require.True(t, rankingCacheNeedsRefresh(
+		items,
+		5*time.Minute,
+		map[string]bool{"A": true, "B": true, "C": true},
+		map[string]bool{"A": true, "C": true},
+	))
+
+	// Newly alive node D missing from ranking -> refresh
+	require.True(t, rankingCacheNeedsRefresh(
+		items,
+		5*time.Minute,
+		map[string]bool{"A": true, "B": true, "C": true, "D": true},
+		map[string]bool{"C": true},
+	))
+
+	// Cache expired -> refresh
+	require.True(t, rankingCacheNeedsRefresh(
+		items,
+		30*time.Minute,
+		map[string]bool{"A": true, "B": true, "C": true},
+		map[string]bool{"C": true},
+	))
+}
+
+func TestBulkRateCrossTargetFreshPrior(t *testing.T) {
+	const t0 = int64(1_765_000_000)
+
+	t.Run("two fresh samples on different targets become known", func(t *testing.T) {
+		s := &Smart{}
+		s.noteBulkRate("site-a", "node-1", 4000, smart.BulkRate{Rate: 4000, Samples: 1, Updated: t0}, t0)
+		_, ok := s.bulkRateFor("site-b", "node-1", t0)
+		require.False(t, ok)
+
+		s.noteBulkRate("site-b", "node-1", 6000, smart.BulkRate{Rate: 6000, Samples: 1, Updated: t0 + 1}, t0+1)
+		rate, ok := s.bulkRateFor("site-c", "node-1", t0+1)
+		require.True(t, ok)
+		require.InDelta(t, 6000.0, rate, 1e-6)
+	})
+
+	t.Run("prior plus post-scan fresh sample becomes known without double counting same-second sample", func(t *testing.T) {
+		s := &Smart{}
+		priors := map[string]smart.BulkRate{
+			"node-1": {Rate: 5000, Samples: 1, Updated: t0 - 10},
+		}
+		s.bulkScanAt.Store(t0)
+		s.bulkPriors.Store(&priors)
+
+		// Same-second fresh sample might already be in the scan: do not double count
+		s.noteBulkRate("site-a", "node-1", 5000, smart.BulkRate{Rate: 5000, Samples: 1, Updated: t0}, t0)
+		_, ok := s.bulkRateFor("site-b", "node-1", t0)
+		require.False(t, ok)
+
+		// Strictly post-scan sample on another target makes it known
+		s.noteBulkRate("site-b", "node-1", 7000, smart.BulkRate{Rate: 7000, Samples: 1, Updated: t0 + 1}, t0+1)
+		rate, ok := s.bulkRateFor("site-c", "node-1", t0+1)
+		require.True(t, ok)
+		require.InDelta(t, 7000.0, rate, 1e-6)
+	})
 }

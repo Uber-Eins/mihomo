@@ -42,12 +42,17 @@ func (r BulkRate) Add(rateKBs float64, now int64) BulkRate {
 var bulkSamplesField = []byte(`"bulk_samples"`)
 
 // ScanBulkRates returns the known rates per target and node, and per node the best
-// of its targets, used for a target the node has no samples for yet.
+// of its targets (with cross-target accumulated sample counts), used for a target the
+// node has no samples for yet.
 func (s *Store) ScanBulkRates(group, config string, now int64) (map[string]map[string]BulkRate, map[string]BulkRate) {
 	allStats, err := s.GetAllStats(group, config)
 	if err != nil {
 		return nil, nil
 	}
+	return scanBulkRatesFrom(allStats, now)
+}
+
+func scanBulkRatesFrom(allStats map[string]map[string][]byte, now int64) (map[string]map[string]BulkRate, map[string]BulkRate) {
 	targets := make(map[string]map[string]BulkRate)
 	priors := make(map[string]BulkRate)
 	for target, nodes := range allStats {
@@ -57,15 +62,24 @@ func (s *Store) ScanBulkRates(group, config string, now int64) (map[string]map[s
 				continue
 			}
 			var rate BulkRate
-			if json.Unmarshal(data, &rate) != nil || !rate.Known() {
+			if json.Unmarshal(data, &rate) != nil || rate.Samples <= 0 || rate.Updated <= 0 {
 				continue
 			}
-			if targets[target] == nil {
-				targets[target] = make(map[string]BulkRate)
+			if rate.Known() {
+				if targets[target] == nil {
+					targets[target] = make(map[string]BulkRate)
+				}
+				targets[target][node] = rate
 			}
-			targets[target][node] = rate
-			if prior, ok := priors[node]; !ok || rate.At(now) > prior.At(now) {
+			if prior, ok := priors[node]; !ok {
 				priors[node] = rate
+			} else {
+				totalSamples := prior.Samples + rate.Samples
+				if rate.At(now) > prior.At(now) {
+					prior = rate
+				}
+				prior.Samples = totalSamples
+				priors[node] = prior
 			}
 		}
 	}
@@ -95,10 +109,15 @@ func SlowNodes(rates map[string]float64, minKBs float64, relative bool) map[stri
 	return slow
 }
 
-// spreadCandidates reorders, in place, the nodes within the tolerance of the top weight by
+// DelayWeight maps a test delay (ms) to a descending score in (0, 1] for cold-start spreading.
+func DelayWeight(delay uint16) float64 {
+	return math.Exp(-float64(delay) / 1000.0)
+}
+
+// SpreadCandidates reorders, in place, the nodes within the tolerance of the top weight by
 // rendezvous hashing: a target keeps landing on the same node, targets spread over the tier.
 // candidates must be in descending weight order; nodes below AllowedWeight never join the tier.
-func spreadCandidates(target string, candidates []NodeWithWeight, tolerance int) {
+func SpreadCandidates(target string, candidates []NodeWithWeight, tolerance int) {
 	if tolerance <= 0 || len(candidates) < 2 || candidates[0].Weight < AllowedWeight {
 		return
 	}
