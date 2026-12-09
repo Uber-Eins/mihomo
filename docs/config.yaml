@@ -1464,6 +1464,27 @@ proxies: # socks5
     # routing-mark: 6666
     # ip-version: ipv4-prefer
 
+  # tor
+  # 需要另外安装 tor（不内嵌），首次使用时由 mihomo 启动并管理，mihomo 退出时 tor 随之退出
+  # 域名原样交给 Tor 由出口节点解析，支持 .onion；不支持 UDP
+  - name: "tor"
+    type: tor
+    udp: false
+    # executable-path: /usr/bin/tor # 默认从 PATH 查找 tor
+    # data-directory: ./tor/example # 默认 tor/<hash>，保存 guard 与目录缓存；目录内的 torrc 文件也会被读取
+    # torrc: # 启动后通过 SETCONF 设置；列表会展开为多行（如 Bridge），布尔值写作 1/0
+    #   ExitNodes: "{jp}"
+    #   UseBridges: true
+    #   ClientTransportPlugin: obfs4 exec /usr/bin/lyrebird
+    #   Bridge:
+    #     - obfs4 192.0.2.1:443 FINGERPRINT cert=... iat-mode=0
+    # tor 自身连接 relay 的流量经由下列选项拨出，因此可以通过其他代理连接 Tor 网络
+    # dialer-proxy: "ss1"
+    # interface-name: "WLAN"
+    # routing-mark: 6666
+    # ip-version: ipv4-prefer
+    # proxy-provider 不支持 tor 节点
+
   # openvpn
   - name: "openvpn"
     type: openvpn

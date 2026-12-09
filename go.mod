@@ -5,6 +5,7 @@ go 1.20
 require (
 	github.com/bahlo/generic-list-go v0.2.0
 	github.com/coreos/go-iptables v0.8.0
+	github.com/cretz/bine v0.2.0
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/easytier/easytier/easytier-go v0.0.0-20261111015056-2abb1676b475
 	github.com/enfein/mieru/v3 v3.40.0

@@ -17,7 +17,7 @@ func ExecCmd(cmdStr string) (string, error) {
 		cmd = exec.Command(args[0], args[1:]...)
 
 	}
-	prepareBackgroundCommand(cmd)
+	PrepareBackgroundCommand(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%v, %s", err, string(out))
@@ -44,7 +44,7 @@ func ExecShell(shellStr string) (string, error) {
 		cmd = exec.Command("sh", "-c", shellStr)
 	}
 
-	prepareBackgroundCommand(cmd)
+	PrepareBackgroundCommand(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("%v, %s", err, string(out))

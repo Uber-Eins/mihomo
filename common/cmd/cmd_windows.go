@@ -7,6 +7,6 @@ import (
 	"syscall"
 )
 
-func prepareBackgroundCommand(cmd *exec.Cmd) {
+func PrepareBackgroundCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }

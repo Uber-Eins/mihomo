@@ -227,6 +227,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewEasyTier(*easyTierOption)
+	case "tor":
+		torOption := &outbound.TorOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, torOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewTor(*torOption)
 	default:
 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
 	}

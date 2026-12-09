@@ -6,6 +6,6 @@ import (
 	"os/exec"
 )
 
-func prepareBackgroundCommand(cmd *exec.Cmd) {
+func PrepareBackgroundCommand(cmd *exec.Cmd) {
 
 }
