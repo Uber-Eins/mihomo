@@ -1817,6 +1817,10 @@ proxy-groups:
     # lazy: true
     # expected-status: 204 # 当健康检查返回状态码与期望值不符时，认为节点不可用
     url: "https://cp.cloudflare.com/generate_204"
+    # url 也可以写成 dns://服务器[:端口][/域名]，经节点的 UDP 转发发送 DNS 查询来测延迟，适合游戏等 UDP 流量
+    # 未写域名时查询根域 NS；只要收到回复就算成功（忽略 rcode 与 expected-status）；不支持 UDP 的节点视为不可用
+    # 每秒重发一次查询直到超时，单个丢包不会判定失败；开启 unified-delay 时计第二次查询的往返时间
+    # url: "dns://1.1.1.1"
     interval: 300
 
   # fallback 将按照 url 测试结果按照节点顺序选择

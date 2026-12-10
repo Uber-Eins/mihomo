@@ -219,6 +219,12 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 
 	unifiedDelay := UnifiedDelay.Load()
 
+	if isDNSTestURL(url) {
+		t, err = p.dnsTest(ctx, url, unifiedDelay)
+		satisfied = err == nil
+		return
+	}
+
 	addr, err := urlToMetadata(url)
 	if err != nil {
 		return
