@@ -125,8 +125,8 @@ func xrayStream(o VlessOption, bridge string) (xrayJSON, error) {
 			return nil, unsupportedXray(item.field)
 		}
 	}
-	if o.Flow != "" && (network != "tcp" || !o.TLS && o.Encryption == "none") {
-		return nil, unsupportedXray("Vision without raw TCP and TLS, REALITY, or VLESS encryption")
+	if o.Flow != "" && o.Encryption == "none" && (network != "tcp" || !o.TLS) {
+		return nil, unsupportedXray("Vision without VLESS encryption requires raw TCP with TLS or REALITY")
 	}
 	stream["network"] = network
 	var err error

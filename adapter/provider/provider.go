@@ -444,11 +444,17 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 				err := override.Apply(mapping)
 				if err != nil {
+					if name != "" {
+						return nil, fmt.Errorf("proxy %q override error: %w", name, err)
+					}
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
 				proxy, err := adapter.ParseProxy(mapping, options...)
 				if err != nil {
+					if appliedName, ok := mapping["name"].(string); ok && appliedName != "" {
+						return nil, fmt.Errorf("proxy %q error: %w", appliedName, err)
+					}
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}
 

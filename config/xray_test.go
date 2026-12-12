@@ -64,8 +64,8 @@ proxies:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := parseProxies(raw); err == nil || !strings.Contains(err.Error(), "legacy h2") {
-		t.Fatalf("h2 with sideload should be rejected, got %v", err)
+	if _, _, err := parseProxies(raw); err == nil || !strings.Contains(err.Error(), `"legacy"`) || !strings.Contains(err.Error(), "legacy h2") {
+		t.Fatalf("h2 with sideload should be rejected with proxy name, got %v", err)
 	}
 	raw, err = UnmarshalRawConfig([]byte(legacy))
 	if err != nil {
