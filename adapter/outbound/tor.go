@@ -5,7 +5,6 @@ package outbound
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -23,7 +22,6 @@ import (
 
 	"github.com/metacubex/mihomo/common/cmd"
 	N "github.com/metacubex/mihomo/common/net"
-	"github.com/metacubex/mihomo/component/auth"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -67,7 +65,7 @@ type Tor struct {
 	mu       sync.Mutex
 	closed   bool
 	process  *torProcess
-	bridge   *torBridge
+	bridge   *socksBridge
 	starting *torStart
 }
 
@@ -239,7 +237,7 @@ func (t *Tor) ensureStarted(ctx context.Context) (string, error) {
 	}
 }
 
-func (t *Tor) start(start *torStart, bridge *torBridge, previous *torProcess) {
+func (t *Tor) start(start *torStart, bridge *socksBridge, previous *torProcess) {
 	ctx, cancel := context.WithTimeout(t.ctx, torStartTimeout)
 	defer cancel()
 	if previous != nil {
@@ -291,10 +289,10 @@ func reserveTorDataDir(ctx context.Context, dataDir string) (*torDataDirOwner, *
 	}
 }
 
-func (t *Tor) startProcess(ctx context.Context, bridge *torBridge) (*torProcess, error) {
+func (t *Tor) startProcess(ctx context.Context, bridge *socksBridge) (*torProcess, error) {
 	if bridge == nil {
 		var err error
-		bridge, err = newTorBridge(t.Name(), t.dialer)
+		bridge, err = newSocksBridge("Tor", t.Name(), t.dialer, t.option.IPVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -384,7 +382,7 @@ func (t *Tor) startProcess(ctx context.Context, bridge *torBridge) (*torProcess,
 	return p, nil
 }
 
-func (p *torProcess) configure(ctx context.Context, controlPortFile string, bridge *torBridge, torrc []*control.KeyVal) (err error) {
+func (p *torProcess) configure(ctx context.Context, controlPortFile string, bridge *socksBridge, torrc []*control.KeyVal) (err error) {
 	controlAddr, err := p.waitControlPort(ctx, controlPortFile)
 	if err != nil {
 		return err
@@ -516,55 +514,6 @@ func (t *Tor) Close() error {
 		go p.release()
 	}
 	return nil
-}
-
-// torBridge is the loopback SOCKS5 server tor uses as Socks5Proxy.
-type torBridge struct {
-	listener net.Listener
-	user     string
-	pass     string
-}
-
-func newTorBridge(name string, dialer C.Dialer) (*torBridge, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("listen tor bridge: %w", err)
-	}
-	b := &torBridge{listener: listener, user: torRandomHex(), pass: torRandomHex()}
-	authenticator := auth.NewAuthenticator([]auth.AuthUser{{User: b.user, Pass: b.pass}})
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go torBridgeHandle(name, conn, authenticator, dialer)
-		}
-	}()
-	return b, nil
-}
-
-func torBridgeHandle(name string, conn net.Conn, authenticator auth.Authenticator, dialer C.Dialer) {
-	addr, command, _, err := socks5.ServerHandshake(conn, authenticator)
-	if err != nil || command != socks5.CmdConnect {
-		_ = conn.Close()
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
-	remote, err := dialer.DialContext(ctx, "tcp", addr.String())
-	cancel()
-	if err != nil {
-		log.Debugln("[Tor](%s) relay connection to %s failed: %v", name, addr, err)
-		_ = conn.Close()
-		return
-	}
-	N.Relay(conn, remote)
-}
-
-func torRandomHex() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
 }
 
 // torLogWriter forwards tor's console log lines, which look like

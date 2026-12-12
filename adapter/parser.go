@@ -63,6 +63,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewVmess(*vmessOption)
 	case "vless":
+		if opt.XrayExecutable != "" {
+			proxy, err = outbound.NewXrayVless(opt.XrayExecutable, basicOption, mapping)
+			break
+		}
 		vlessOption := &outbound.VlessOption{
 			BasicOption: basicOption,
 			// Keep the default when the option is omitted.
@@ -242,7 +246,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		return nil, err
 	}
 
-	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
+	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist && !(proxyType == "vless" && opt.XrayExecutable != "") {
 		muxOption := &outbound.SingMuxOption{}
 		if err := decoder.Decode(muxMapping, muxOption); err != nil {
 			_ = proxy.Close()
@@ -263,9 +267,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 }
 
 type proxyOption struct {
-	DialerForAPI C.Dialer
-	TunnelForAPI C.Tunnel
-	ProviderName string
+	DialerForAPI   C.Dialer
+	TunnelForAPI   C.Tunnel
+	ProviderName   string
+	XrayExecutable string
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -293,5 +298,11 @@ func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
+	}
+}
+
+func WithXrayExecutable(executable string) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.XrayExecutable = executable
 	}
 }

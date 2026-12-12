@@ -22,6 +22,9 @@ func Tags() (tags []string) {
 	if NoTor {
 		tags = append(tags, "no_tor")
 	}
+	if NoXray {
+		tags = append(tags, "no_xray")
+	}
 	if WithGVisor {
 		tags = append(tags, "with_gvisor")
 	}

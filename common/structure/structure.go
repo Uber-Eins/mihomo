@@ -17,6 +17,7 @@ type Option struct {
 	TagName          string
 	WeaklyTypedInput bool
 	KeyReplacer      *strings.Replacer
+	ErrorUnused      bool
 }
 
 var DefaultKeyReplacer = strings.NewReplacer("_", "-")
@@ -578,6 +579,15 @@ func (d *Decoder) decodeStructFromMap(name string, dataVal, val reflect.Value) e
 		// Set the map to nil so we have none so that the next check will
 		// not error (ErrorUnused)
 		dataValKeysUnused = nil
+	}
+
+	if d.option.ErrorUnused && len(dataValKeysUnused) > 0 {
+		keys := make([]string, 0, len(dataValKeysUnused))
+		for key := range dataValKeysUnused {
+			keys = append(keys, fmt.Sprint(key))
+		}
+		sort.Strings(keys)
+		errors = append(errors, fmt.Sprintf("'%s' has unsupported fields: %s", name, strings.Join(keys, ", ")))
 	}
 
 	if len(targetValKeysUnused) > 0 {

@@ -106,7 +106,12 @@ type User struct {
 }
 
 // ServerHandshake fast-tracks SOCKS initialization to get target address to connect on server side.
-func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, command Command, user string, err error) {
+func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (Addr, Command, string, error) {
+	return ServerHandshakeWithUDP(rw, authenticator, nil)
+}
+
+// ServerHandshakeWithUDP uses bindUDP for the bound address of an authenticated UDP association.
+func ServerHandshakeWithUDP(rw net.Conn, authenticator auth.Authenticator, bindUDP func() (net.Addr, error)) (addr Addr, command Command, user string, err error) {
 	// Read RFC 1928 for request and reply structure and sizes.
 	buf := make([]byte, MaxAddrLen)
 	// read VER, NMETHODS, METHODS
@@ -192,8 +197,14 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, 
 
 	switch command {
 	case CmdConnect, CmdUDPAssociate:
-		// Acquire server listened address info
-		localAddr := ParseAddrToSocksAddr(rw.LocalAddr())
+		boundAddr := rw.LocalAddr()
+		if command == CmdUDPAssociate && bindUDP != nil {
+			boundAddr, err = bindUDP()
+			if err != nil {
+				return
+			}
+		}
+		localAddr := ParseAddrToSocksAddr(boundAddr)
 		if localAddr == nil {
 			err = ErrAddressNotSupported
 		} else {
