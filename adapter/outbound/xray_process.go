@@ -300,11 +300,17 @@ func (m *xrayManager) start(executable string) {
 	var p *xrayProcess
 	if len(selected) != 0 {
 		var err error
-		p, err = startXray(executable, selected)
+		p, err = startXray(executable)
+		if err == nil {
+			err = p.apply(selected)
+		}
 		if err != nil {
+			p.stop()
+			p = nil
 			err = fmt.Errorf("start %s: %w", executable, err)
 			log.Errorln("[Xray] %v", err)
 			for _, change := range selected {
+				change.state.clear()
 				change.err = err
 			}
 		}
@@ -364,35 +370,19 @@ func (p *xrayProcess) stop() {
 	}
 }
 
-func startXray(executable string, changes []*xrayChange) (p *xrayProcess, err error) {
+func startXray(executable string) (*xrayProcess, error) {
 	ss, api, err := xrayPorts()
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			for _, change := range changes {
-				change.state.clear()
-			}
-		}
-	}()
-	users := []xrayJSON{}
-	outbounds := []xrayJSON{{"tag": "mihomo-reject", "protocol": "blackhole"}}
-	rules := []xrayJSON{}
-	for _, change := range changes {
-		if err := change.openBridge(); err != nil {
-			return nil, err
-		}
-		users = append(users, change.node.user())
-		outbounds = append(outbounds, change.bridgeOutbound(), change.spec.outbound)
-		rules = append(rules, change.node.rule())
-	}
+	// Without an initial client Xray starts SS2022 in single-user mode.
+	bootstrap := xrayJSON{"email": "bootstrap", "password": xraySSKey}
 	config := xrayJSON{
 		"log":       xrayJSON{"loglevel": "warning", "access": "none"},
 		"api":       xrayJSON{"tag": "mihomo-api", "listen": api, "services": []string{"HandlerService", "RoutingService"}},
-		"inbounds":  []xrayJSON{xraySSInbound(ss.Port(), users)},
-		"outbounds": outbounds,
-		"routing":   xrayRouting(rules),
+		"inbounds":  []xrayJSON{xraySSInbound(ss.Port(), []xrayJSON{bootstrap})},
+		"outbounds": []xrayJSON{{"tag": "mihomo-reject", "protocol": "blackhole"}},
+		"routing":   xrayRouting([]xrayJSON{}),
 	}
 	data, err := json.Marshal(config)
 	if err != nil {
@@ -426,8 +416,7 @@ func startXray(executable string, changes []*xrayChange) (p *xrayProcess, err er
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Verify the SS inbound is ready.
-	if _, err := process.call("inboundusercount", nil, "-tag="+xrayInbound); err != nil {
+	if err := process.changeUsers("rmu", "Removed", 1, nil, "-tag="+xrayInbound, "bootstrap"); err != nil {
 		process.stop()
 		return nil, err
 	}
@@ -485,14 +474,30 @@ func (p *xrayProcess) apply(changes []*xrayChange) error {
 }
 
 func (p *xrayProcess) install(changes []*xrayChange) error {
-	var outbounds, rules, users []xrayJSON
+	var outbounds []xrayJSON
 	for _, change := range changes {
 		outbounds = append(outbounds, change.bridgeOutbound(), change.spec.outbound)
-		rules = append(rules, change.node.rule())
-		users = append(users, change.node.user())
 	}
 	if _, err := p.call("ado", xrayJSON{"outbounds": outbounds}); err != nil {
-		return err
+		// ado may have installed a prefix. Undo it before isolating the bad node.
+		if cleanupErr := p.removeOutbounds(changes); cleanupErr != nil {
+			return cleanupErr
+		}
+		if len(changes) == 1 {
+			changes[0].err = err
+			changes[0].state.clear()
+			return nil
+		}
+		mid := len(changes) / 2
+		if err := p.install(changes[:mid]); err != nil {
+			return err
+		}
+		return p.install(changes[mid:])
+	}
+	var rules, users []xrayJSON
+	for _, change := range changes {
+		rules = append(rules, change.node.rule())
+		users = append(users, change.node.user())
 	}
 	if _, err := p.call("adrules", xrayJSON{"routing": xrayRouting(rules)}, "-append"); err != nil {
 		return err
@@ -502,18 +507,26 @@ func (p *xrayProcess) install(changes []*xrayChange) error {
 
 func (p *xrayProcess) remove(changes []*xrayChange) error {
 	users := []string{"-tag=" + xrayInbound}
-	var rules, outbounds []string
+	var rules []string
 	for _, change := range changes {
 		n := change.node
 		users = append(users, n.id)
 		rules = append(rules, "r-"+n.id)
-		outbounds = append(outbounds, "vless-"+n.id, "bridge-"+n.id)
 	}
 	if err := p.changeUsers("rmu", "Removed", len(changes), nil, users...); err != nil {
 		return err
 	}
 	if _, err := p.call("rmrules", nil, rules...); err != nil {
 		return err
+	}
+	return p.removeOutbounds(changes)
+}
+
+func (p *xrayProcess) removeOutbounds(changes []*xrayChange) error {
+	var outbounds []string
+	for _, change := range changes {
+		id := change.node.id
+		outbounds = append(outbounds, "vless-"+id, "bridge-"+id)
 	}
 	_, err := p.call("rmo", nil, outbounds...)
 	return err

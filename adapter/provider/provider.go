@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/dlclark/regexp2"
@@ -399,12 +401,13 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		for _, filterReg := range filterRegs {
 		LOOP1:
 			for idx, mapping := range schema.Proxies {
+				nameKey, typeKey := "name", "type"
+				native := adapter.IsNativeXray(mapping)
+				if native {
+					nameKey, typeKey = "tag", "protocol"
+				}
 				if len(excludeTypeArray) > 0 {
-					mType, ok := mapping["type"]
-					if !ok {
-						continue
-					}
-					pType, ok := mType.(string)
+					pType, ok := mapping[typeKey].(string)
 					if !ok {
 						continue
 					}
@@ -414,11 +417,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 						}
 					}
 				}
-				mName, ok := mapping["name"]
-				if !ok {
-					continue
-				}
-				name, ok := mName.(string)
+				name, ok := mapping[nameKey].(string)
 				if !ok {
 					continue
 				}
@@ -438,12 +437,18 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					continue
 				}
 
+				if native {
+					mapping = maps.Clone(mapping)
+				}
 				if len(dialerProxy) > 0 {
 					mapping["dialer-proxy"] = dialerProxy
 				}
 
-				err := override.Apply(mapping)
-				if err != nil {
+				if native {
+					if override.DialerProxy != nil {
+						mapping["dialer-proxy"] = *override.DialerProxy
+					}
+				} else if err := override.Apply(mapping); err != nil {
 					if name != "" {
 						return nil, fmt.Errorf("proxy %q override error: %w", name, err)
 					}
@@ -452,6 +457,10 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 				proxy, err := adapter.ParseProxy(mapping, options...)
 				if err != nil {
+					if errors.Is(err, adapter.ErrXraySideload) {
+						log.Warnln("[Provider](%s) skipping proxy %q: %v", pdName, name, err)
+						continue
+					}
 					if appliedName, ok := mapping["name"].(string); ok && appliedName != "" {
 						return nil, fmt.Errorf("proxy %q error: %w", appliedName, err)
 					}

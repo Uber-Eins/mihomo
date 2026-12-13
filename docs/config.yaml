@@ -120,9 +120,16 @@ experimental:
 
   # 由外部 Xray-core 处理所有 vless 节点（proxies 与 proxy-provider），需要另外安装 xray（不内嵌）
   # 所有节点共用一个 xray 进程，首次使用时由 mihomo 启动，节点增删通过 xray api 实时生效
-  # 节点在面板、策略组、规则中仍显示为 vless；xray 连接服务器的流量经由节点自身的 dialer-proxy/interface-name/routing-mark 拨出，服务器域名由 mihomo 解析
+  # proxies 与 proxy-provider 可直接使用 Xray 出站配置（仅支持 protocol: vless，不写 type），tag 为节点名
+  # proxies:
+  #   - tag: proxy
+  #     protocol: vless
+  #     settings: {address: vpn.example.com, port: 443, id: "9554c7d0-816c-4b26-bb4a-71624da93c92", encryption: none}
+  #     streamSettings: {network: raw, sockopt: {dialerProxy: node-a}}
+  # dialerProxy 指向 mihomo 节点，XHTTP 下载与上传共用同一拨号代理
+  # 兼容原有 type: vless 写法，mihomo 会将其转换为 Xray 出站配置
   # 无法原样转换为 Xray 配置的选项会直接报错（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等），不会回退到 mihomo 自带的 vless
-  # 节点按 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖
+  # 节点按 tag 或 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖
   #sideload-xray-core: /usr/bin/xray # 或 xray（从 PATH 查找）
 
 # 类似于 /etc/hosts, 仅支持配置单个 IP

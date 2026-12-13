@@ -5,6 +5,7 @@ package outbound
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -75,6 +76,103 @@ func NewXrayVless(executable string, basic BasicOption, mapping map[string]any) 
 	if err != nil {
 		return nil, err
 	}
+	return newXrayOutbound(executable, option, outbound)
+}
+
+func copyXrayValue(value any) any {
+	switch v := value.(type) {
+	case xrayJSON:
+		return copyXrayValue(map[string]any(v))
+	case map[any]any:
+		m := make(map[string]any, len(v))
+		for key, item := range v {
+			m[fmt.Sprint(key)] = copyXrayValue(item)
+		}
+		return m
+	case map[string]any:
+		m := make(map[string]any, len(v))
+		for key, item := range v {
+			m[key] = copyXrayValue(item)
+		}
+		return m
+	case []any:
+		items := make([]any, len(v))
+		for i, item := range v {
+			items[i] = copyXrayValue(item)
+		}
+		return items
+	default:
+		return v
+	}
+}
+
+func xrayObject(parent map[string]any, key string) (map[string]any, error) {
+	if parent[key] == nil {
+		parent[key] = map[string]any{}
+	}
+	obj, ok := parent[key].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s must be an object", key)
+	}
+	return obj, nil
+}
+
+func NewNativeXrayOutbound(executable string, basic BasicOption, mapping map[string]any) (ProxyAdapter, error) {
+	if executable == "" {
+		return nil, fmt.Errorf("native Xray outbound requires experimental.sideload-xray-core")
+	}
+	name, _ := mapping["tag"].(string)
+	if name == "" {
+		return nil, fmt.Errorf("native Xray outbound requires a tag")
+	}
+	if mapping["protocol"] != "vless" {
+		return nil, fmt.Errorf("unsupported Xray protocol %q (only vless is supported)", mapping["protocol"])
+	}
+	if mapping["proxySettings"] != nil {
+		return nil, fmt.Errorf("proxySettings is not supported; use streamSettings.sockopt.dialerProxy instead")
+	}
+	outbound := copyXrayValue(mapping).(map[string]any)
+	stream, err := xrayObject(outbound, "streamSettings")
+	if err != nil {
+		return nil, err
+	}
+	sockopt, err := xrayObject(stream, "sockopt")
+	if err != nil {
+		return nil, err
+	}
+	basic.DialerProxy, _ = sockopt["dialerProxy"].(string)
+	bridge := "bridge-" + xrayNodeID(name).String()
+	sockopt["dialerProxy"] = bridge
+	xhttp, _ := stream["xhttpSettings"].(map[string]any)
+	if download, ok := xhttp["downloadSettings"].(map[string]any); ok {
+		sockopt, err := xrayObject(download, "sockopt")
+		if err != nil {
+			return nil, err
+		}
+		if proxy, _ := sockopt["dialerProxy"].(string); proxy != "" && proxy != basic.DialerProxy {
+			return nil, fmt.Errorf("XHTTP downloadSettings.dialerProxy must match the outbound dialerProxy")
+		}
+		sockopt["dialerProxy"] = bridge
+	}
+	// Provider overrides take precedence for both legs, which share one bridge.
+	if proxy, ok := outbound["dialer-proxy"].(string); ok {
+		basic.DialerProxy = proxy
+		delete(outbound, "dialer-proxy")
+	}
+	if _, err := json.Marshal(outbound); err != nil {
+		return nil, err
+	}
+	settings, _ := outbound["settings"].(map[string]any)
+	if servers, _ := settings["vnext"].([]any); settings["address"] == nil && len(servers) > 0 {
+		settings, _ = servers[0].(map[string]any)
+	}
+	option := VlessOption{BasicOption: basic, Name: name, UDP: true, XUDP: true}
+	option.Server, _ = settings["address"].(string)
+	option.Port, _ = strconv.Atoi(fmt.Sprint(settings["port"]))
+	return newXrayOutbound(executable, option, outbound)
+}
+
+func newXrayOutbound(executable string, option VlessOption, outbound xrayJSON) (ProxyAdapter, error) {
 	id := xrayNodeID(option.Name)
 	outbound["tag"] = "vless-" + id.String()
 	key := base64.StdEncoding.EncodeToString(id[:])

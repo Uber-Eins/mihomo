@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -8,10 +9,19 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 )
 
+var ErrXraySideload = errors.New("invalid Xray outbound")
+
+func IsNativeXray(mapping map[string]any) bool {
+	_, typed := mapping["type"]
+	_, protocol := mapping["protocol"]
+	return !typed && protocol
+}
+
 func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	proxyType, existType := mapping["type"].(string)
-	if !existType {
+	native := IsNativeXray(mapping)
+	if !existType && !native {
 		return nil, fmt.Errorf("missing type")
 	}
 
@@ -26,6 +36,17 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		proxy outbound.ProxyAdapter
 		err   error
 	)
+	if native || proxyType == "vless" && opt.XrayExecutable != "" {
+		if native {
+			proxy, err = outbound.NewNativeXrayOutbound(opt.XrayExecutable, basicOption, mapping)
+		} else {
+			proxy, err = outbound.NewXrayVless(opt.XrayExecutable, basicOption, mapping)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrXraySideload, err)
+		}
+		return NewProxy(outbound.NewAutoCloseProxyAdapter(proxy)), nil
+	}
 	switch proxyType {
 	case "ss":
 		ssOption := &outbound.ShadowSocksOption{BasicOption: basicOption}
@@ -63,10 +84,6 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		}
 		proxy, err = outbound.NewVmess(*vmessOption)
 	case "vless":
-		if opt.XrayExecutable != "" {
-			proxy, err = outbound.NewXrayVless(opt.XrayExecutable, basicOption, mapping)
-			break
-		}
 		vlessOption := &outbound.VlessOption{
 			BasicOption: basicOption,
 			// Keep the default when the option is omitted.
@@ -246,7 +263,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		return nil, err
 	}
 
-	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist && !(proxyType == "vless" && opt.XrayExecutable != "") {
+	if muxMapping, muxExist := mapping["smux"].(map[string]any); muxExist {
 		muxOption := &outbound.SingMuxOption{}
 		if err := decoder.Decode(muxMapping, muxOption); err != nil {
 			_ = proxy.Close()

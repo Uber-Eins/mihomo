@@ -80,3 +80,45 @@ proxies:
 		t.Fatal("removing sideload did not restore native VLESS")
 	}
 }
+
+func TestNativeXrayProvider(t *testing.T) {
+	raw, err := UnmarshalRawConfig([]byte(`
+experimental: {sideload-xray-core: xray}
+proxies:
+  - {tag: top, protocol: vless, settings: {address: vpn.example, port: 443}}
+proxy-providers:
+  inline:
+    type: inline
+    filter: ^keep
+    exclude-filter: excluded
+    exclude-type: vmess
+    dialer-proxy: upstream
+    override: {dialer-proxy: top, udp: false}
+    payload:
+      - {tag: keep-native, protocol: vless}
+      - {tag: keep-native, protocol: vless}
+      - {tag: keep-excluded, protocol: vless}
+      - {tag: filtered, protocol: vless}
+      - {tag: keep-other, protocol: vmess}
+      - {name: keep-bad, type: vless, network: h2, server: vpn.example, port: 443, uuid: bad}
+      - {name: keep-http, type: http, server: vpn.example, port: 80}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxies, providers, err := parseProxies(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxies["top"].Close()
+	nodes := providers["inline"].Proxies()
+	for _, node := range nodes {
+		defer node.Close()
+	}
+	if len(nodes) != 2 || nodes[0].Name() != "keep-native" || nodes[1].Name() != "keep-http" {
+		t.Fatalf("unexpected provider nodes: %v", nodes)
+	}
+	if nodes[0].ProxyInfo().DialerProxy != "top" || !nodes[0].SupportUDP() || proxies["top"].Addr() != "vpn.example:443" {
+		t.Fatalf("unexpected native options: %+v", nodes[0].ProxyInfo())
+	}
+}

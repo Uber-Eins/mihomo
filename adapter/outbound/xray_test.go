@@ -162,6 +162,7 @@ if [ "$1" = api ]; then
     printf '%s\n' "$2" >> "$XRAY_TEST_DIR/calls"
     while [ -f "$XRAY_TEST_DIR/$2.hold" ]; do sleep 0.01; done
     if [ "$2" = adu ] && [ -f "$XRAY_TEST_DIR/adu.fail" ]; then
+        rm "$XRAY_TEST_DIR/adu.fail"
         printf 'Added 0 user(s) in total.\n'
         exit 0
     fi
@@ -271,7 +272,7 @@ exec "$XRAY_TEST_REAL" "$@"
 	defer unblockAdd()
 	results := make(chan error, size+2)
 	go func() { results <- echo(leader) }()
-	waitUntil(func() bool { return counts()["ado"] == 1 })
+	waitUntil(func() bool { return counts()["ado"] == 2 })
 	for _, node := range nodes {
 		node := node
 		go func() { results <- echo(node) }()
@@ -287,8 +288,8 @@ exec "$XRAY_TEST_REAL" "$@"
 		wait(results)
 	}
 	for _, action := range []string{"ado", "adrules", "adu"} {
-		if n := counts()[action]; n != 2 {
-			t.Fatalf("%s ran %d times, want one leader call and one batch for %d nodes", action, n, size)
+		if n := counts()[action]; n != 3 {
+			t.Fatalf("%s ran %d times, want startup, leader and one batch for %d nodes", action, n, size)
 		}
 	}
 	xrayTestUserCount(t, sharedXray.process, size+2)
@@ -298,7 +299,7 @@ exec "$XRAY_TEST_REAL" "$@"
 	if err := leader.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(func() bool { return counts()["rmu"] == 1 })
+	waitUntil(func() bool { return counts()["rmu"] == 2 })
 	for _, node := range nodes {
 		if err := node.Close(); err != nil {
 			t.Fatal(err)
@@ -311,8 +312,12 @@ exec "$XRAY_TEST_REAL" "$@"
 		xrayTestWaitRemoval(t, ctx, node)
 	}
 	for _, action := range []string{"rmu", "rmrules", "rmo"} {
-		if n := counts()[action]; n != 2 {
-			t.Fatalf("%s ran %d times, want one leader call and one batch for %d nodes", action, n, size)
+		want := 2
+		if action == "rmu" {
+			want++ // bootstrap user
+		}
+		if n := counts()[action]; n != want {
+			t.Fatalf("%s ran %d times, want %d", action, n, want)
 		}
 	}
 	xrayTestUserCount(t, sharedXray.process, 1)
@@ -328,7 +333,7 @@ exec "$XRAY_TEST_REAL" "$@"
 	defer unblockFailure()
 	failed, next := newProxy("failed-batch"), newProxy("waiting-for-restart")
 	go func() { results <- echo(failed) }()
-	waitUntil(func() bool { return counts()["adu"] == 3 })
+	waitUntil(func() bool { return counts()["adu"] == 4 })
 	go func() { results <- echo(next) }()
 	waitUntil(func() bool { return queued(1) })
 	unblockFailure()
@@ -338,11 +343,46 @@ exec "$XRAY_TEST_REAL" "$@"
 		t.Fatal("the mismatched adu count did not restart Xray")
 	}
 	for _, action := range []string{"ado", "adrules", "adu"} {
-		if n := counts()[action]; n != 3 {
-			t.Fatalf("%s ran %d times, want the original batches plus the failed batch only", action, n)
+		if n := counts()[action]; n != 5 {
+			t.Fatalf("%s ran %d times, want the original batches plus failure and restart", action, n)
 		}
 	}
 	xrayTestUserCount(t, sharedXray.process, 3)
+	if err := echo(first); err != nil {
+		t.Fatal(err)
+	}
+
+	invalid, err := NewNativeXrayOutbound(wrapper, BasicOption{}, map[string]any{
+		"tag": "broken", "protocol": "vless", "settings": map[string]any{
+			"address": "vps.invalid", "port": 443, "id": xrayTestUUID, "encryption": "invalid",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer invalid.Close()
+	old = sharedXray.process
+	before, after := newProxy("before"), newProxy("after")
+	bad := make(chan error, 1)
+	func() {
+		sharedXray.updates.Lock()
+		defer sharedXray.updates.Unlock()
+		go func() { results <- echo(before) }()
+		waitUntil(func() bool { return queued(1) })
+		go func() { bad <- echo(invalid.(*xrayVless)) }()
+		waitUntil(func() bool { return queued(2) })
+		go func() { results <- echo(after) }()
+		waitUntil(func() bool { return queued(3) })
+	}()
+	wait(results)
+	wait(results)
+	if err := <-bad; err == nil || !strings.Contains(err.Error(), "broken") || !strings.Contains(err.Error(), "encryption") {
+		t.Fatalf("invalid node error: %v", err)
+	}
+	if sharedXray.process != old {
+		t.Fatal("invalid outbound restarted Xray")
+	}
+	xrayTestUserCount(t, old, 5)
 	if err := echo(first); err != nil {
 		t.Fatal(err)
 	}

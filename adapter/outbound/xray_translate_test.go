@@ -20,6 +20,48 @@ port: 443
 uuid: 9554c7d0-816c-4b26-bb4a-71624da93c92
 `
 
+func TestNativeXrayOutbound(t *testing.T) {
+	sock := map[string]any{"dialerProxy": "parent", "mark": 42}
+	download := map[string]any{}
+	mapping := map[string]any{
+		"tag": "native", "protocol": "vless",
+		"settings": map[string]any{"vnext": []any{map[any]any{"address": "vpn.example", "port": 443}}},
+		"streamSettings": map[string]any{
+			"sockopt": sock, "xhttpSettings": map[string]any{"downloadSettings": download},
+		},
+	}
+	if _, err := NewNativeXrayOutbound("", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "experimental.sideload-xray-core") {
+		t.Fatalf("missing sideload error: %v", err)
+	}
+	p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if p.Name() != "native" || p.Addr() != "vpn.example:443" || !p.SupportUDP() || p.ProxyInfo().DialerProxy != "parent" {
+		t.Fatalf("unexpected native proxy: %s %s %+v", p.Name(), p.Addr(), p.ProxyInfo())
+	}
+	id := xrayNodeID("native").String()
+	got := p.(*xrayVless).spec.outbound
+	stream := got["streamSettings"].(map[string]any)
+	top := stream["sockopt"].(map[string]any)
+	leg := stream["xhttpSettings"].(map[string]any)["downloadSettings"].(map[string]any)["sockopt"].(map[string]any)
+	if got["tag"] != "vless-"+id || top["dialerProxy"] != "bridge-"+id || top["mark"] != 42 || leg["dialerProxy"] != top["dialerProxy"] {
+		t.Fatalf("unexpected rewrite: %+v", got)
+	}
+	if mapping["tag"] != "native" || sock["dialerProxy"] != "parent" || len(download) != 0 {
+		t.Fatal("caller mapping mutated")
+	}
+	download["sockopt"] = map[string]any{"dialerProxy": "other"}
+	if _, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "dialerProxy") {
+		t.Fatalf("conflicting dialer error: %v", err)
+	}
+	mapping["protocol"] = "vmess"
+	if _, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "vmess") {
+		t.Fatalf("protocol error: %v", err)
+	}
+}
+
 func TestTranslateXrayVless(t *testing.T) {
 	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	executable, _ := exec.LookPath("xray")
