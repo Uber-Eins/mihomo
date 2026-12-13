@@ -190,6 +190,8 @@ func (b *Base) Close() error {
 	return nil
 }
 
+var NativeXrayDialKeys = []string{"dialer-proxy", "interface-name", "routing-mark", "tfo", "mptcp", "ip-version", "udp"}
+
 type BasicOption struct {
 	TFO         bool        `proxy:"tfo,omitempty"`
 	MPTCP       bool        `proxy:"mptcp,omitempty"`
@@ -204,6 +206,7 @@ type BasicOption struct {
 	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
 	TunnelForAPI C.Tunnel `proxy:"-"`
 	ProviderName string   `proxy:"-"`
+	FromProvider bool     `proxy:"-"`
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {

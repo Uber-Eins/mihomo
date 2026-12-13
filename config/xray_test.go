@@ -93,9 +93,10 @@ proxy-providers:
     exclude-filter: excluded
     exclude-type: vmess
     dialer-proxy: upstream
-    override: {dialer-proxy: top, udp: false}
+    override: {additional-prefix: pre-, dialer-proxy: top, udp: false, interface-name: test0, routing-mark: 99, tfo: true, mptcp: true, ip-version: ipv6}
     payload:
-      - {tag: keep-native, protocol: vless}
+      - {TAG: keep-native, PROTOCOL: vless, streamSettings: {sockopt: {mark: 12}}}
+      - {tag: keep-log, protocol: vless, streamSettings: {tlsSettings: {masterKeyLog: log}}}
       - {tag: keep-native, protocol: vless}
       - {tag: keep-excluded, protocol: vless}
       - {tag: filtered, protocol: vless}
@@ -115,10 +116,11 @@ proxy-providers:
 	for _, node := range nodes {
 		defer node.Close()
 	}
-	if len(nodes) != 2 || nodes[0].Name() != "keep-native" || nodes[1].Name() != "keep-http" {
+	if len(nodes) != 2 || nodes[0].Name() != "pre-keep-native" || nodes[1].Name() != "pre-keep-http" {
 		t.Fatalf("unexpected provider nodes: %v", nodes)
 	}
-	if nodes[0].ProxyInfo().DialerProxy != "top" || !nodes[0].SupportUDP() || proxies["top"].Addr() != "vpn.example:443" {
+	info := nodes[0].ProxyInfo()
+	if info.DialerProxy != "top" || info.Interface != "test0" || info.RoutingMark != 99 || !info.TFO || !info.MPTCP || nodes[0].SupportUDP() || proxies["top"].Addr() != "vpn.example:443" {
 		t.Fatalf("unexpected native options: %+v", nodes[0].ProxyInfo())
 	}
 }

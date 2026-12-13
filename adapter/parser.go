@@ -3,6 +3,7 @@ package adapter
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
@@ -13,8 +14,16 @@ var ErrXraySideload = errors.New("invalid Xray outbound")
 
 func IsNativeXray(mapping map[string]any) bool {
 	_, typed := mapping["type"]
-	_, protocol := mapping["protocol"]
-	return !typed && protocol
+	return !typed && NativeXrayKey(mapping, "protocol") != ""
+}
+
+func NativeXrayKey(mapping map[string]any, name string) string {
+	for key := range mapping {
+		if strings.EqualFold(key, name) {
+			return key
+		}
+	}
+	return ""
 }
 
 func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
@@ -30,6 +39,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
 		ProviderName: opt.ProviderName,
+		FromProvider: opt.FromProvider,
 	}
 
 	var (
@@ -287,6 +297,7 @@ type proxyOption struct {
 	DialerForAPI   C.Dialer
 	TunnelForAPI   C.Tunnel
 	ProviderName   string
+	FromProvider   bool
 	XrayExecutable string
 }
 
@@ -315,6 +326,7 @@ func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 func WithProviderName(name string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.ProviderName = name
+		opt.FromProvider = true
 	}
 }
 

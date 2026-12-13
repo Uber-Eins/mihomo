@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/convert"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
@@ -404,7 +405,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 				nameKey, typeKey := "name", "type"
 				native := adapter.IsNativeXray(mapping)
 				if native {
-					nameKey, typeKey = "tag", "protocol"
+					nameKey, typeKey = adapter.NativeXrayKey(mapping, "tag"), adapter.NativeXrayKey(mapping, "protocol")
 				}
 				if len(excludeTypeArray) > 0 {
 					pType, ok := mapping[typeKey].(string)
@@ -437,22 +438,28 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					continue
 				}
 
+				target := mapping
 				if native {
-					mapping = maps.Clone(mapping)
+					target = map[string]any{"name": name}
 				}
 				if len(dialerProxy) > 0 {
-					mapping["dialer-proxy"] = dialerProxy
+					target["dialer-proxy"] = dialerProxy
 				}
 
-				if native {
-					if override.DialerProxy != nil {
-						mapping["dialer-proxy"] = *override.DialerProxy
-					}
-				} else if err := override.Apply(mapping); err != nil {
+				if err := override.Apply(target); err != nil {
 					if name != "" {
 						return nil, fmt.Errorf("proxy %q override error: %w", name, err)
 					}
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
+				}
+				if native {
+					mapping = maps.Clone(mapping)
+					mapping[nameKey] = target["name"]
+					for _, key := range outbound.NativeXrayDialKeys {
+						if value, ok := target[key]; ok {
+							mapping[key] = value
+						}
+					}
 				}
 
 				proxy, err := adapter.ParseProxy(mapping, options...)

@@ -943,7 +943,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		if err != nil {
 			name, _ := mapping["name"].(string)
 			if adapter.IsNativeXray(mapping) {
-				name, _ = mapping["tag"].(string)
+				name, _ = mapping[adapter.NativeXrayKey(mapping, "tag")].(string)
 			}
 			if name != "" {
 				return nil, nil, fmt.Errorf("proxy %q: %w", name, err)

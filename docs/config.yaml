@@ -127,6 +127,9 @@ experimental:
   #     settings: {address: vpn.example.com, port: 443, id: "9554c7d0-816c-4b26-bb4a-71624da93c92", encryption: none}
   #     streamSettings: {network: raw, sockopt: {dialerProxy: node-a}}
   # dialerProxy 指向 mihomo 节点，XHTTP 下载与上传共用同一拨号代理
+  # sockopt 的 mark/interface/tcpFastOpen/tcpMptcp/domainStrategy 分别映射到 mihomo 的 routing-mark/interface-name/tfo/mptcp/ip-version
+  # targetStrategy 固定为 AsIs；proxy-provider 禁用 masterKeyLog
+  # 可用 mux（如 xudpConcurrency）聚合 UDP；不写 mux 时 VLESS 仍使用 XUDP（非 Vision 的 53/443 端口除外）
   # 兼容原有 type: vless 写法，mihomo 会将其转换为 Xray 出站配置
   # 无法原样转换为 Xray 配置的选项会直接报错（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等），不会回退到 mihomo 自带的 vless
   # 节点按 tag 或 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖

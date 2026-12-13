@@ -5,7 +5,9 @@ package outbound
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -46,7 +48,7 @@ func TestNativeXrayOutbound(t *testing.T) {
 	stream := got["streamSettings"].(map[string]any)
 	top := stream["sockopt"].(map[string]any)
 	leg := stream["xhttpSettings"].(map[string]any)["downloadSettings"].(map[string]any)["sockopt"].(map[string]any)
-	if got["tag"] != "vless-"+id || top["dialerProxy"] != "bridge-"+id || top["mark"] != 42 || leg["dialerProxy"] != top["dialerProxy"] {
+	if got["tag"] != "vless-"+id || top["dialerProxy"] != "bridge-"+id || p.ProxyInfo().RoutingMark != 42 || leg["dialerProxy"] != top["dialerProxy"] {
 		t.Fatalf("unexpected rewrite: %+v", got)
 	}
 	if mapping["tag"] != "native" || sock["dialerProxy"] != "parent" || len(download) != 0 {
@@ -59,6 +61,93 @@ func TestNativeXrayOutbound(t *testing.T) {
 	mapping["protocol"] = "vmess"
 	if _, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "vmess") {
 		t.Fatalf("protocol error: %v", err)
+	}
+}
+
+func TestNativeXrayStreams(t *testing.T) {
+	for _, transport := range []string{"xhttpSettings", "splithttpSettings"} {
+		for _, extra := range []bool{false, true} {
+			ech := map[string]any{}
+			download := map[string]any{
+				"tlssettings":   map[string]any{"echSockopt": ech},
+				"xhttpSettings": map[string]any{"downloadSettings": map[string]any{}},
+			}
+			http := map[string]any{"downloadSettings": download}
+			if extra {
+				http = map[string]any{"extra": http}
+			}
+			mapping := map[string]any{"TAG": "native", "Protocol": "vless", "streamsettings": map[string]any{
+				"sockopt": map[string]any{"dialerproxy": "parent"}, "tlsSettings": map[string]any{}, transport: http,
+			}}
+			p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := p.(*xrayVless).spec.outbound
+			p.Close()
+			body, err := json.Marshal(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bridge := "bridge-" + xrayNodeID("native").String()
+			if out["streamsettings"] != nil || strings.Count(string(body), `"dialerProxy":"`+bridge+`"`) != 5 || strings.Count(string(body), `"domainStrategy":"AsIs"`) != 5 {
+				t.Fatalf("unexpected streams: %s", body)
+			}
+			ech["dialerProxy"] = "other"
+			if _, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "dialerProxy") {
+				t.Fatalf("conflicting ECH proxy: %v", err)
+			}
+		}
+	}
+}
+
+func TestNativeXrayDialOptions(t *testing.T) {
+	for strategy, version := range map[string]string{
+		"AsIs": "dual", "UseIP": "dual", "ForceIP": "dual", "UseIPv4": "ipv4", "ForceIPv4": "ipv4",
+		"UseIPv6": "ipv6", "ForceIPv6": "ipv6", "UseIPv4v6": "ipv4-prefer", "ForceIPv4v6": "ipv4-prefer",
+		"UseIPv6v4": "ipv6-prefer", "ForceIPv6v4": "ipv6-prefer",
+	} {
+		sock := map[string]any{"domainStrategy": strategy, "interface": "test0", "tcpFastOpen": 2, "tcpMptcp": true}
+		mapping := map[string]any{"tag": "native", "protocol": "vless", "targetstrategy": "UseIP", "streamSettings": map[string]any{"sockopt": sock}}
+		p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec := p.(*xrayVless).spec
+		p.Close()
+		got := spec.outbound["streamSettings"].(map[string]any)["sockopt"].(map[string]any)
+		if spec.basic.IPVersion.String() != version || !spec.basic.TFO || !spec.basic.MPTCP || spec.basic.Interface != "test0" || got["domainStrategy"] != "AsIs" || spec.outbound["targetStrategy"] != "AsIs" {
+			t.Fatalf("%s: %+v %+v", strategy, spec.basic, spec.outbound)
+		}
+	}
+}
+
+func TestNativeXrayValidation(t *testing.T) {
+	large := filepath.Join(t.TempDir(), "cert")
+	if err := os.WriteFile(large, make([]byte, 1<<20+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		obj  map[string]any
+		want string
+	}{
+		{map[string]any{"key": 1, "KEY": 2}, "outbound.settings[0]"},
+		{map[string]any{"DIALERPROXY": "other"}, "dialerProxy"},
+		{map[string]any{"certificateFile": "/dev/zero"}, "certificateFile"},
+		{map[string]any{"certificateFILE": large}, "certificateFILE"},
+		{map[string]any{"masterkeylog": "log"}, "masterKeyLog"},
+	} {
+		mapping := map[string]any{"tag": "native", "protocol": "vless", "settings": []any{tc.obj}}
+		if _, err := NewNativeXrayOutbound("xray", BasicOption{ProviderName: "test"}, mapping); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: %v", tc.obj, err)
+		}
+		if tc.want == "masterKeyLog" {
+			p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Close()
+		}
 	}
 }
 
