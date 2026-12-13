@@ -226,7 +226,7 @@ func NewNativeXrayOutbound(executable string, basic BasicOption, mapping map[str
 	}
 	outbound := copyXrayValue(mapping).(map[string]any)
 	if err := walkXray(outbound, "outbound", func(obj map[string]any, path string) error {
-		return normalizeXray(obj, path, basic.FromProvider || basic.ProviderName != "")
+		return normalizeXray(obj, path, basic.ProviderName != "")
 	}); err != nil {
 		return nil, err
 	}
