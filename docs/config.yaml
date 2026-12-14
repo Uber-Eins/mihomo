@@ -131,7 +131,7 @@ experimental:
   # targetStrategy 固定为 AsIs；proxy-provider 禁用 masterKeyLog
   # 可用 mux（如 xudpConcurrency）聚合 UDP；不写 mux 时 VLESS 仍使用 XUDP（非 Vision 的 53/443 端口除外）
   # 兼容原有 type: vless 写法，mihomo 会将其转换为 Xray 出站配置
-  # 无法原样转换为 Xray 配置的选项会直接报错（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等），不会回退到 mihomo 自带的 vless
+  # 无法原样转换的选项（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等）会导致 proxies 报错，proxy-provider 默认跳过该节点
   # 节点按 tag 或 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖
   #sideload-xray-core: /usr/bin/xray # 或 xray（从 PATH 查找）
 
@@ -1963,6 +1963,8 @@ proxy-providers:
       url: https://cp.cloudflare.com/generate_204
       # expected-status: 204 # 当健康检查返回状态码与期望值不符时，认为节点不可用
     override: # 覆写节点加载时的一些配置项
+      # allow-fallback: false # 仅显式启用时，本订阅中 type: vless 节点在 Xray 配置解析失败后可改用 mihomo 内置 VLESS
+      # 两种实现的兼容性和安全行为可能不同。原生 Xray 出站、进程启动失败或连接失败均不会触发回退。
       skip-cert-verify: true
       name-cert-verify: example.com # 仅修改证书 DNSName 校验目标，不修改 SNI
       udp: true

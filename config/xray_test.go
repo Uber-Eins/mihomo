@@ -23,6 +23,7 @@ proxies:
 proxy-providers:
   inline:
     type: inline
+    override: {allow-fallback: true}
     payload:
       - name: provider
         type: vless
@@ -78,6 +79,43 @@ proxies:
 	t.Cleanup(func() { _ = native["legacy"].Close() })
 	if raw.Experimental.SideloadXrayCore != "" || native["legacy"].Type() != C.Vless {
 		t.Fatal("removing sideload did not restore native VLESS")
+	}
+}
+
+func TestXrayProviderAllowFallback(t *testing.T) {
+	raw, err := UnmarshalRawConfig([]byte(`
+experimental: {sideload-xray-core: xray}
+proxy-providers:
+  strict:
+    type: inline
+    override: {allow-fallback: false}
+    payload: &nodes
+      - {name: legacy, type: vless, server: vpn.example, port: 443, uuid: 9554c7d0-816c-4b26-bb4a-71624da93c92, alterId: 0, cipher: auto}
+      - {name: broken, type: vless, server: vpn.example, port: 443}
+      - {tag: invalid-native, protocol: vless, streamSettings: {tlsSettings: {masterKeyLog: log}}}
+      - {name: other, type: http, server: vpn.example, port: 80}
+  compat:
+    type: inline
+    override: {allow-fallback: true, additional-prefix: pre-, interface-name: test0}
+    payload: *nodes
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, providers, err := parseProxies(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strict, compat := providers["strict"].Proxies(), providers["compat"].Proxies()
+	for _, node := range append(strict, compat...) {
+		defer node.Close()
+	}
+	if len(strict) != 1 || strict[0].Name() != "other" {
+		t.Fatalf("unexpected strict nodes: %v", strict)
+	}
+	if len(compat) != 2 || compat[0].Name() != "pre-legacy" || compat[0].Type() != C.Vless ||
+		compat[0].ProxyInfo().Interface != "test0" || compat[1].Name() != "pre-other" {
+		t.Fatalf("unexpected fallback nodes: %v", compat)
 	}
 }
 
