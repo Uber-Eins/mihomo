@@ -3,6 +3,7 @@ package mmdb
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/metacubex/mihomo/log"
@@ -34,11 +35,43 @@ type IPInfo struct {
 	Name string `maxminddb:"name"`
 }
 
+const (
+	geoLiteASN = "GeoLite2-ASN"
+	dbipASN    = "DBIP-ASN-Lite (compat=GeoLite2-ASN)"
+	ipInfoASN  = "ipinfo generic_asn_free.mmdb"
+)
+
+func (r ASNReader) CanEnumerate(asn string) bool {
+	switch r.Metadata.DatabaseType {
+	case geoLiteASN, dbipASN:
+		// LookupASN also returns "0" for addresses absent from the database.
+		return asn != "0"
+	case ipInfoASN:
+		return true
+	}
+	return false
+}
+
 func (r IPReader) LookupCode(ipAddress net.IP) []string {
+	return r.codes(func(v any) { _ = r.Lookup(ipAddress, v) })
+}
+
+func NewIPReader(db *maxminddb.Reader) IPReader {
+	r := IPReader{Reader: db}
+	switch db.Metadata.DatabaseType {
+	case "sing-geoip":
+		r.databaseType = typeSing
+	case "Meta-geoip0":
+		r.databaseType = typeMetaV0
+	}
+	return r
+}
+
+func (r IPReader) codes(decode func(any)) []string {
 	switch r.databaseType {
 	case typeMaxmind:
 		var country geoip2Country
-		_ = r.Lookup(ipAddress, &country)
+		decode(&country)
 		if country.Country.IsoCode == "" {
 			return []string{}
 		}
@@ -46,7 +79,7 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 
 	case typeSing:
 		var code string
-		_ = r.Lookup(ipAddress, &code)
+		decode(&code)
 		if code == "" {
 			return []string{}
 		}
@@ -54,7 +87,7 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 
 	case typeMetaV0:
 		var record any
-		_ = r.Lookup(ipAddress, &record)
+		decode(&record)
 		switch record := record.(type) {
 		case string:
 			return []string{record}
@@ -73,17 +106,62 @@ func (r IPReader) LookupCode(ipAddress net.IP) []string {
 }
 
 func (r ASNReader) LookupASN(ip net.IP) (string, string) {
+	return r.asn(func(v any) { _ = r.Lookup(ip, v) })
+}
+
+func (r ASNReader) asn(decode func(any)) (string, string) {
 	switch r.Metadata.DatabaseType {
-	case "GeoLite2-ASN", "DBIP-ASN-Lite (compat=GeoLite2-ASN)":
+	case geoLiteASN, dbipASN:
 		var result GeoLite2
-		_ = r.Lookup(ip, &result)
+		decode(&result)
 		return fmt.Sprint(result.AutonomousSystemNumber), result.AutonomousSystemOrganization
-	case "ipinfo generic_asn_free.mmdb":
+	case ipInfoASN:
 		var result IPInfo
-		_ = r.Lookup(ip, &result)
-		return result.ASN[2:], result.Name
+		decode(&result)
+		if len(result.ASN) >= 2 {
+			return result.ASN[2:], result.Name
+		}
 	default:
 		log.Warnln("Unsupported ASN type: %s", r.Metadata.DatabaseType)
 	}
 	return "", ""
+}
+
+func (r IPReader) NetworksForCodes(codes map[string]bool, add func(netip.Prefix) error) error {
+	return networks(r.Reader, func(decode func(any)) bool {
+		for _, code := range r.codes(decode) {
+			if codes[code] {
+				return true
+			}
+		}
+		return false
+	}, add)
+}
+
+func (r ASNReader) NetworksForASNs(asns map[string]bool, add func(netip.Prefix) error) error {
+	return networks(r.Reader, func(decode func(any)) bool {
+		asn, _ := r.asn(decode)
+		return asns[asn]
+	}, add)
+}
+
+func networks(db *maxminddb.Reader, matches func(func(any)) bool, add func(netip.Prefix) error) error {
+	it := db.Networks(maxminddb.SkipAliasedNetworks)
+	var n *net.IPNet
+	var err error
+	decode := func(v any) { n, err = it.Network(v) }
+	for it.Next() {
+		match := matches(decode)
+		if err != nil {
+			return err
+		}
+		if match {
+			ip, _ := netip.AddrFromSlice(n.IP)
+			bits, _ := n.Mask.Size()
+			if err := add(netip.PrefixFrom(ip, bits)); err != nil {
+				return err
+			}
+		}
+	}
+	return it.Err()
 }

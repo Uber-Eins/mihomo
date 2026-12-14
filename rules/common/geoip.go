@@ -17,10 +17,11 @@ import (
 
 type GEOIP struct {
 	Base
-	country     string
-	adapter     string
-	noResolveIP bool
-	isSourceIP  bool
+	country      string
+	adapter      string
+	noResolveIP  bool
+	isSourceIP   bool
+	ownedMatcher router.IPMatcher
 }
 
 var _ C.Rule = (*GEOIP)(nil)
@@ -179,12 +180,24 @@ func (g *GEOIP) GetIPMatcher() (router.IPMatcher, error) {
 }
 
 func (g *GEOIP) getIPMatcher() (router.IPMatcher, error) {
+	if g.ownedMatcher != nil {
+		return g.ownedMatcher, nil
+	}
 	geoIPMatcher, err := geodata.LoadGeoIPMatcher(g.country)
 	if err != nil {
 		return nil, fmt.Errorf("[GeoIP] %w", err)
 	}
 	return geoIPMatcher, nil
 
+}
+
+func NewUncachedGEOIP(country string) (*GEOIP, error) {
+	if err := geodata.InitGeoIP(); err != nil {
+		return nil, err
+	}
+	country = strings.ToLower(country)
+	m, err := geodata.LoadGeoIPMatcherUncached(country)
+	return &GEOIP{country: country, ownedMatcher: m}, err
 }
 
 func (g *GEOIP) GetRecodeSize() int {

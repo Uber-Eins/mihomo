@@ -125,7 +125,7 @@ func ClassifyTargetName(target string) TargetKind {
 			return TargetKindBroad
 		}
 		return TargetKindRuleName
-	case "RuleSet", "GeoSite":
+	case "RuleSet", "GeoSite", "RuleCompressed":
 		if broadSetNames[name] {
 			return TargetKindBroad
 		}
@@ -166,7 +166,7 @@ func RulePayload(target string) (ruleType, payload string, ok bool) {
 		return "", "", false
 	}
 	switch ruleType {
-	case "RuleSet", "GeoSite":
+	case "RuleSet", "GeoSite", "RuleCompressed":
 		return ruleType, payload, true
 	}
 	return "", "", false

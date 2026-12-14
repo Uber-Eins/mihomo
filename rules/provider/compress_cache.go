@@ -29,6 +29,8 @@ type cacheMetadata struct {
 	Payload       string
 	Providers     map[string]string
 	GeoSite       string
+	GeoIP         string
+	ASN           string
 	DroppedParams bool
 }
 
@@ -69,11 +71,11 @@ func (s compressSource) hash() string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-func geoSiteHash() (string, error) {
-	if err := geodata.InitGeoSite(); err != nil {
+func geoHash(init func() error, path func() string) (string, error) {
+	if err := init(); err != nil {
 		return "", err
 	}
-	f, err := os.Open(C.Path.GeoSite())
+	f, err := os.Open(path())
 	if err != nil {
 		return "", err
 	}
@@ -83,9 +85,16 @@ func geoSiteHash() (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), err
 }
 
+func geoIPHash() (string, error) {
+	if geodata.GeodataMode() {
+		return geoHash(geodata.InitGeoIP, C.Path.GeoIP)
+	}
+	return geoHash(geodata.InitGeoIP, C.Path.MMDB)
+}
+
 func (s *CompressedSet) fingerprint() string {
 	h := sha256.New()
-	io.WriteString(h, "compress-rules:mrs:v1")
+	fmt.Fprintf(h, "compress-rules:mrs:v2:%t", geodata.GeodataMode())
 	for _, line := range s.payload {
 		h.Write([]byte{0})
 		io.WriteString(h, strings.TrimSpace(line))
@@ -121,8 +130,20 @@ func (s *CompressedSet) cached(payload string, providers map[string]P.RuleProvid
 		}
 	}
 	if m.sources.GeoSite != "" {
-		hash, err := geoSiteHash()
+		hash, err := geoHash(geodata.InitGeoSite, C.Path.GeoSite)
 		if err != nil || hash != m.sources.GeoSite {
+			return nil
+		}
+	}
+	if m.sources.GeoIP != "" {
+		hash, err := geoIPHash()
+		if err != nil || hash != m.sources.GeoIP {
+			return nil
+		}
+	}
+	if m.sources.ASN != "" {
+		hash, err := geoHash(geodata.InitASN, C.Path.ASN)
+		if err != nil || hash != m.sources.ASN {
 			return nil
 		}
 	}

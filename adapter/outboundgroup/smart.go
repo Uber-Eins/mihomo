@@ -36,6 +36,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
+	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
@@ -1570,9 +1571,10 @@ func (s *Smart) needsASNKey(target, asn string) bool {
 	return smart.NeedsASNKey(target, ruleCount, s.asnDiversityOf(target, asn))
 }
 
-// ruleEntryCount counts provider rules for RuleSet and matcher domains for geosite.
 func (s *Smart) ruleEntryCount(ruleType, payload string) int {
 	switch ruleType {
+	case "RuleCompressed":
+		return RP.CompressedCount(payload)
 	case "RuleSet":
 		if count, loaded := s.ruleCountCache.Load(payload); loaded {
 			return count

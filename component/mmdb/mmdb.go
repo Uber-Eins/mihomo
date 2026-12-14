@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	mihomoOnce "github.com/metacubex/mihomo/common/once"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -19,10 +20,12 @@ const (
 )
 
 var (
-	ipReader  IPReader
-	asnReader ASNReader
-	ipOnce    sync.Once
-	asnOnce   sync.Once
+	IPUpdated  = utils.NewCallback[struct{}]()
+	ASNUpdated = utils.NewCallback[struct{}]()
+	ipReader   IPReader
+	asnReader  ASNReader
+	ipOnce     sync.Once
+	asnOnce    sync.Once
 )
 
 func LoadFromBytes(buffer []byte) {
@@ -31,15 +34,7 @@ func LoadFromBytes(buffer []byte) {
 		if err != nil {
 			log.Fatalln("Can't load mmdb: %s", err.Error())
 		}
-		ipReader = IPReader{Reader: mmdb}
-		switch mmdb.Metadata.DatabaseType {
-		case "sing-geoip":
-			ipReader.databaseType = typeSing
-		case "Meta-geoip0":
-			ipReader.databaseType = typeMetaV0
-		default:
-			ipReader.databaseType = typeMaxmind
-		}
+		ipReader = NewIPReader(mmdb)
 	})
 }
 
@@ -59,15 +54,7 @@ func IPInstance() IPReader {
 		if err != nil {
 			log.Fatalln("Can't load MMDB: %s", err.Error())
 		}
-		ipReader = IPReader{Reader: mmdb}
-		switch mmdb.Metadata.DatabaseType {
-		case "sing-geoip":
-			ipReader.databaseType = typeSing
-		case "Meta-geoip0":
-			ipReader.databaseType = typeMetaV0
-		default:
-			ipReader.databaseType = typeMaxmind
-		}
+		ipReader = NewIPReader(mmdb)
 	})
 
 	return ipReader
@@ -89,8 +76,10 @@ func ASNInstance() ASNReader {
 
 func ReloadIP() {
 	mihomoOnce.Reset(&ipOnce)
+	IPUpdated.Emit(struct{}{})
 }
 
 func ReloadASN() {
 	mihomoOnce.Reset(&asnOnce)
+	ASNUpdated.Emit(struct{}{})
 }

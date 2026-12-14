@@ -6,12 +6,43 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
+	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/rules"
+	RP "github.com/metacubex/mihomo/rules/provider"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestSmartCompressedCount(t *testing.T) {
+	defer C.SetHomeDir(C.Path.HomeDir())
+	C.SetHomeDir(t.TempDir())
+	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"custom": {
+		Path: "./cache", Format: "mrs", Payload: []string{
+			"DOMAIN-SUFFIX,a.com", "DOMAIN,sub.a.com", "IP-CIDR,10.0.0.0/8", "DOMAIN-KEYWORD,tracker",
+		},
+	}}, nil, rules.ParseRule)
+	require.NoError(t, err)
+	const target = "RuleCompressed [custom]"
+	kind, name, ok := smart.RulePayload(target)
+	require.True(t, ok)
+	require.True(t, smart.NeedsASNKey(target, smart.BroadRuleCount, 0))
+	s := &Smart{}
+	ready := make(chan struct{})
+	stop := sets[name].Start(nil, utils.NewCallback[P.RuleProvider](), func() { close(ready) })
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("compressed matcher not ready")
+	}
+	// The domain set keeps separate terminals for a.com and its suffix.
+	require.Equal(t, 4, s.ruleEntryCount(kind, name))
+	stop()
+	require.Zero(t, s.ruleEntryCount(kind, name))
+}
 
 func TestSmartDialTimeout(t *testing.T) {
 	const maxTimeout = 5 * time.Second

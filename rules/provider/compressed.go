@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/geodata"
+	"github.com/metacubex/mihomo/component/mmdb"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -115,19 +117,30 @@ func (m *compressedMatcher) release() {
 	}
 }
 
+func (s *CompressedSet) parseFallback(tp, value, target string, params []string, sub map[string][]C.Rule) (C.Rule, error) {
+	switch tp {
+	case "GEOSITE":
+		return common.NewUncachedGEOSITE(value)
+	case "GEOIP":
+		if geodata.GeodataMode() && !strings.EqualFold(value, "lan") {
+			return common.NewUncachedGEOIP(value)
+		}
+		fallthrough
+	case "RULE-SET", "IP-CIDR", "IP-CIDR6", "IP-ASN":
+		// Match the compressed form, which drops these members' src/no-resolve.
+		params = nil
+	}
+	return s.parse(tp, value, target, params, sub)
+}
+
 func (s *CompressedSet) fallback(providers map[string]P.RuleProvider) *compressedMatcher {
 	log.Warnln("[Compress] %s: matching sources until compression finishes", s.name)
 	m := &compressedMatcher{fallback: []*baseProvider{}}
 	for _, line := range s.payload {
 		tp, value, target, params := common.ParseRulePayload(line, false)
-		switch tp {
-		case "RULE-SET", "IP-CIDR", "IP-CIDR6":
-			// Match the compressed form, which drops these members' src/no-resolve.
-			params = nil
-		}
-		r, err := s.parse(tp, value, target, params, nil)
+		r, err := s.parseFallback(tp, value, target, params, nil)
 		if rs, ok := r.(*RuleSet); ok {
-			rs.source, err = m.acquire(providers[value], s.parse)
+			rs.source, err = m.acquire(providers[value], s.parseFallback)
 		}
 		if err != nil {
 			log.Errorln("[Compress] %s: %s: %v", s.name, line, err)
@@ -140,6 +153,16 @@ func (s *CompressedSet) fallback(providers map[string]P.RuleProvider) *compresse
 
 // Serialize large builds, including across config reloads that reuse a directory.
 var compressionMu sync.Mutex
+var activeCompressed sync.Map
+
+func CompressedCount(name string) int {
+	if v, ok := activeCompressed.Load(name); ok {
+		if m := v.(*CompressedSet).current.Load(); m != nil && m.fallback == nil {
+			return m.domains.Count() + m.ips.Count() + m.classical.Count()
+		}
+	}
+	return 0
+}
 
 func (s *CompressedSet) Start(providers map[string]P.RuleProvider, updates *utils.Callback[P.RuleProvider], refresh func()) func() {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -162,6 +185,22 @@ func (s *CompressedSet) Start(providers map[string]P.RuleProvider, updates *util
 			schedule()
 		}
 	})
+	ipUpdates := mmdb.IPUpdated
+	if geodata.GeodataMode() {
+		ipUpdates = geodata.GeoIPUpdated
+	}
+	ip := ipUpdates.Register(func(struct{}) {
+		m := s.current.Load()
+		if m == nil || m.fallback != nil || m.sources.GeoIP != "" {
+			schedule()
+		}
+	})
+	asn := mmdb.ASNUpdated.Register(func(struct{}) {
+		m := s.current.Load()
+		if m == nil || m.fallback != nil || m.sources.ASN != "" {
+			schedule()
+		}
+	})
 	payload := s.fingerprint()
 	publish := func(m *compressedMatcher) {
 		if m.sources.DroppedParams {
@@ -179,6 +218,7 @@ func (s *CompressedSet) Start(providers map[string]P.RuleProvider, updates *util
 		publish(s.fallback(providers))
 		schedule()
 	}
+	activeCompressed.Store(s.name, s)
 	go func() {
 		if s.current.Load().fallback == nil {
 			refresh()
@@ -218,9 +258,12 @@ func (s *CompressedSet) Start(providers map[string]P.RuleProvider, updates *util
 		}
 	}()
 	return func() {
+		activeCompressed.CompareAndDelete(s.name, s)
 		cancel()
 		rules.Close()
 		geo.Close()
+		ip.Close()
+		asn.Close()
 	}
 }
 

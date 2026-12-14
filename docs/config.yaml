@@ -2097,6 +2097,8 @@ compress-rules:
     payload:
       - RULE-SET,rule4
       - GEOSITE,Category-Ads-All
+      - GEOIP,CN # 展开为 IP 段，lan、private 和否定规则保留为 classical
+      - IP-ASN,13335 # 按 ASN 数据库展开为 IP 段
       - DOMAIN-SUFFIX,a.com
       - IP-CIDR,10.0.0.0/8
 

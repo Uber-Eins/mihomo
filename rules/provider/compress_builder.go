@@ -1,16 +1,22 @@
 package provider
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 
 	"github.com/metacubex/mihomo/component/cidr"
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/geodata/router"
+	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/trie"
+	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/rules/common"
+
+	"github.com/oschwald/maxminddb-golang"
 )
 
 type compressBuilder struct {
@@ -18,6 +24,8 @@ type compressBuilder struct {
 	providers map[string]P.RuleProvider
 	domains   trie.CollapsedDomainBuilder
 	ips       *cidr.IpCidrSet
+	codes     map[string]bool
+	asns      map[string]bool
 	seen      map[string]bool
 	leftovers strings.Builder
 	sources   cacheMetadata
@@ -25,9 +33,11 @@ type compressBuilder struct {
 
 func (b *compressBuilder) add(line string) error {
 	tp, value, _, params := common.ParseRulePayload(line, false)
-	if tp == "IP-CIDR" || tp == "IP-CIDR6" || tp == "RULE-SET" {
+	switch tp {
+	case "IP-CIDR", "IP-CIDR6", "RULE-SET", "GEOIP", "IP-ASN":
 		if _, drop := common.ParseParams(params); drop {
 			b.sources.DroppedParams = true
+			line = tp + "," + value
 		}
 	}
 	switch tp {
@@ -35,7 +45,7 @@ func (b *compressBuilder) add(line string) error {
 		return b.provider(value)
 	case "GEOSITE":
 		if b.sources.GeoSite == "" {
-			hash, err := geoSiteHash()
+			hash, err := geoHash(geodata.InitGeoSite, C.Path.GeoSite)
 			if err != nil {
 				return err
 			}
@@ -55,13 +65,98 @@ func (b *compressBuilder) add(line string) error {
 		}
 	case "IP-CIDR", "IP-CIDR6":
 		return b.ips.AddIpCidrForString(value)
+	case "GEOIP":
+		code := strings.ToLower(value)
+		if code == "lan" {
+			break
+		}
+		if b.codes == nil {
+			b.codes = make(map[string]bool)
+		}
+		if code != "private" && !strings.HasPrefix(code, "!") {
+			b.codes[code] = true
+			return nil
+		}
+	case "IP-ASN":
+		b.asns[value] = true
+		return nil
 	}
+	b.leftover(line)
+	return nil
+}
+
+func (b *compressBuilder) leftover(line string) {
 	if !b.seen[line] {
 		b.seen[line] = true
 		b.leftovers.WriteString(line)
 		b.leftovers.WriteByte('\n')
 	}
+}
+
+// The updater closes the shared mmap before rewriting it. Walk a snapshot
+// so the iterator and the fingerprint always refer to the same data.
+func mmdbSnapshot(init func() error, path func() string) (*maxminddb.Reader, string, error) {
+	if err := init(); err != nil {
+		return nil, "", err
+	}
+	data, err := os.ReadFile(path())
+	if err != nil {
+		return nil, "", err
+	}
+	db, err := maxminddb.FromBytes(data)
+	return db, fmt.Sprintf("%x", sha256.Sum256(data)), err
+}
+
+func (b *compressBuilder) geoIP() error {
+	if !geodata.GeodataMode() && len(b.codes) > 0 {
+		db, hash, err := mmdbSnapshot(geodata.InitGeoIP, C.Path.MMDB)
+		if err != nil {
+			return err
+		}
+		b.sources.GeoIP = hash
+		return mmdb.NewIPReader(db).NetworksForCodes(b.codes, b.ips.AddIpCidr)
+	}
+	hash, err := geoIPHash()
+	if err != nil {
+		return err
+	}
+	b.sources.GeoIP = hash
+	for code := range b.codes {
+		loader, err := geodata.GetGeoDataLoader(geodata.LoaderName())
+		if err != nil {
+			return err
+		}
+		list, err := loader.LoadGeoIP(code)
+		if err != nil {
+			return err
+		}
+		for _, block := range list {
+			ip, _ := netip.AddrFromSlice(block.Ip)
+			if err := b.ips.AddIpCidr(netip.PrefixFrom(ip, int(block.Prefix))); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func (b *compressBuilder) ipASN() error {
+	db, hash, err := mmdbSnapshot(geodata.InitASN, C.Path.ASN)
+	if err != nil {
+		return err
+	}
+	b.sources.ASN = hash
+	r := mmdb.ASNReader{Reader: db}
+	for asn := range b.asns {
+		if strings.HasPrefix(asn, "!") || !r.CanEnumerate(asn) {
+			b.leftover("IP-ASN," + asn)
+			delete(b.asns, asn)
+		}
+	}
+	if len(b.asns) == 0 {
+		return nil
+	}
+	return r.NetworksForASNs(b.asns, b.ips.AddIpCidr)
 }
 
 func (b *compressBuilder) geoSite(code string) error {
@@ -149,9 +244,20 @@ func (b *compressBuilder) provider(name string) error {
 }
 
 func (b *compressBuilder) build() (*compressedMatcher, error) {
+	b.asns = make(map[string]bool)
 	for _, line := range b.set.payload {
 		if err := b.add(line); err != nil {
 			return nil, fmt.Errorf("%s: %w", line, err)
+		}
+	}
+	if b.codes != nil {
+		if err := b.geoIP(); err != nil {
+			return nil, err
+		}
+	}
+	if len(b.asns) > 0 {
+		if err := b.ipASN(); err != nil {
+			return nil, err
 		}
 	}
 	m := &compressedMatcher{sources: b.sources}
