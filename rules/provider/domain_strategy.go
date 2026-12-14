@@ -2,6 +2,7 @@ package provider
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -38,17 +39,28 @@ func (d *domainStrategy) Reset() {
 	d.count = 0
 }
 
-func (d *domainStrategy) Insert(rule string) {
+func checkDomainSlash(rule string) error {
 	if strings.ContainsRune(rule, '/') {
-		log.Warnln("skip invalid domain from rule provider: invalid domain %q: slash is not allowed", rule)
-		return
+		return fmt.Errorf("invalid domain %q: slash is not allowed", rule)
+	}
+	return nil
+}
+
+func (d *domainStrategy) Insert(rule string) {
+	if err := d.insert(rule); err != nil {
+		log.Warnln("skip invalid domain from rule provider: %s", err)
+	}
+}
+
+func (d *domainStrategy) insert(rule string) error {
+	if err := checkDomainSlash(rule); err != nil {
+		return err
 	}
 	err := d.domainSetBuilder.Insert(rule)
-	if err != nil {
-		log.Warnln("skip invalid domain from rule provider: %s", err)
-	} else {
+	if err == nil {
 		d.count++
 	}
+	return err
 }
 
 func (d *domainStrategy) FinishInsert() {

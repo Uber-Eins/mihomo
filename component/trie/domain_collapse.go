@@ -18,6 +18,8 @@ type CollapsedDomainBuilder struct {
 	offsets []uint32
 }
 
+var ErrDomainArenaFull = errors.New("domain arena exceeds 1 GiB")
+
 const (
 	exactView = 1 << 31 // the exact parent of a "+." entry: the key without its trailing '.'
 	plusView  = 1 << 30 // a kept suffix key including its '+' marker
@@ -37,7 +39,7 @@ func (b *CollapsedDomainBuilder) Insert(pattern string) error {
 		return invalidDomainError(pattern, "too long")
 	}
 	if len(b.arena)+len(pattern)+2 > viewMask^math.MaxUint32 {
-		return errors.New("domain arena exceeds 1 GiB")
+		return ErrDomainArenaFull
 	}
 	offset := uint32(len(b.arena))
 	b.offsets = append(b.offsets, offset)

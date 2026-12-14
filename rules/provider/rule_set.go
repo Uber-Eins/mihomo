@@ -5,6 +5,7 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rules/common"
 )
 
@@ -38,14 +39,26 @@ func (rs *RuleSet) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, 
 
 // MatchDomain implements C.DomainMatcher
 func (rs *RuleSet) MatchDomain(domain string) bool {
-	ok, _ := rs.Match(&C.Metadata{Host: domain}, C.RuleMatchHelper{})
-	return ok
+	return rs.matchPart(&C.Metadata{Host: domain, NetWork: C.InvalidNet}, true)
 }
 
 // MatchIp implements C.IpMatcher
 func (rs *RuleSet) MatchIp(ip netip.Addr) bool {
-	ok, _ := rs.Match(&C.Metadata{DstIP: ip}, C.RuleMatchHelper{})
-	return ok
+	return rs.matchPart(&C.Metadata{DstIP: ip, NetWork: C.InvalidNet}, false)
+}
+
+func (rs *RuleSet) matchPart(md *C.Metadata, domain bool) bool {
+	p, ok := rs.getProvider()
+	if !ok {
+		return false
+	}
+	if c, ok := p.Strategy().(*classicalStrategy); ok {
+		if domain {
+			return matchRules(c.domainRules, md, C.RuleMatchHelper{})
+		}
+		return matchRules(c.ipRules, md, C.RuleMatchHelper{})
+	}
+	return p.Match(md, C.RuleMatchHelper{})
 }
 
 func (rs *RuleSet) Adapter() string {
@@ -77,7 +90,31 @@ func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
 		return rs.source, true
 	}
 	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
+	if ok {
+		b := providerBase(pp)
+		if b.compressOnly.Load() {
+			b.mu.Lock()
+			if b.compressOnly.Load() {
+				b.loadMatcher(pp)
+				UseRuleProvider(pp, "nested RULE-SET")
+			}
+			b.mu.Unlock()
+		}
+	}
 	return pp, ok
+}
+
+func (b *baseProvider) loadMatcher(p P.RuleProvider) {
+	src, err := readSource(p)
+	if err == nil {
+		var strategy ruleStrategy
+		strategy, err = src.matcher(b.parse, false)
+		if err == nil {
+			b.strategy.Store(&strategy)
+			return
+		}
+	}
+	log.Errorln("[Compress] rule provider [%s]: %v", p.Name(), err)
 }
 
 func NewRuleSet(ruleProviderName string, adapter string, isSrc bool, noResolveIP bool) (*RuleSet, error) {

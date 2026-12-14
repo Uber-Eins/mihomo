@@ -10,9 +10,10 @@ import (
 )
 
 type classicalStrategy struct {
-	rules []C.Rule
-	count int
-	parse common.ParseRuleFunc
+	rules                []C.Rule
+	domainRules, ipRules []C.Rule
+	count                int
+	parse                common.ParseRuleFunc
 }
 
 func (c *classicalStrategy) Behavior() P.RuleBehavior {
@@ -20,7 +21,11 @@ func (c *classicalStrategy) Behavior() P.RuleBehavior {
 }
 
 func (c *classicalStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	for _, rule := range c.rules {
+	return matchRules(c.rules, metadata, helper)
+}
+
+func matchRules(rules []C.Rule, metadata *C.Metadata, helper C.RuleMatchHelper) bool {
+	for _, rule := range rules {
 		if m, _ := rule.Match(metadata, helper); m {
 			return true
 		}
@@ -35,16 +40,32 @@ func (c *classicalStrategy) Count() int {
 
 func (c *classicalStrategy) Reset() {
 	c.rules = nil
+	c.domainRules, c.ipRules = nil, nil
 	c.count = 0
 }
 
 func (c *classicalStrategy) Insert(rule string) {
-	r, err := c.payloadToRule(rule)
-	if err != nil {
+	if err := c.insert(rule); err != nil {
 		log.Warnln("parse classical rule [%s] error: %s", rule, err.Error())
-	} else {
-		c.rules = append(c.rules, r)
-		c.count++
+	}
+}
+
+func (c *classicalStrategy) insert(line string) error {
+	r, err := c.payloadToRule(line)
+	if err == nil {
+		c.appendRule(r)
+	}
+	return err
+}
+
+func (c *classicalStrategy) appendRule(r C.Rule) {
+	c.rules = append(c.rules, r)
+	c.count++
+	switch r.RuleType() {
+	case C.Domain, C.DomainSuffix, C.DomainKeyword, C.DomainRegex, C.DomainWildcard, C.GEOSITE:
+		c.domainRules = append(c.domainRules, r)
+	case C.GEOIP, C.IPASN, C.IPSuffix, C.IPCIDR:
+		c.ipRules = append(c.ipRules, r)
 	}
 }
 

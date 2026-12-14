@@ -2090,6 +2090,7 @@ rule-providers:
 
 # 仅用于合并的 rule-provider 只更新文件，不常驻加载匹配器；其他位置也引用时会警告并保留匹配器
 # 无有效缓存时先按原规则逐条匹配，后台合并完成后切换；更新期间继续使用上次结果
+# DNS 和 sniffer 的域名、IP 列表分别只匹配合并规则中的域名、目标 IP 部分
 compress-rules:
   all-ad:
     path: ./compress/all-ad # 缓存目录，每组规则使用独立目录
@@ -2097,7 +2098,7 @@ compress-rules:
     payload:
       - RULE-SET,rule4
       - GEOSITE,Category-Ads-All
-      - GEOIP,CN # 展开为 IP 段，lan、private 和否定规则保留为 classical
+      - GEOIP,CN # 展开为 IP 段，lan 和否定规则保留为 classical
       - IP-ASN,13335 # 按 ASN 数据库展开为 IP 段
       - DOMAIN-SUFFIX,a.com
       - IP-CIDR,10.0.0.0/8

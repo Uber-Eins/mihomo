@@ -52,6 +52,7 @@ type ruleStrategy interface {
 	Count() int
 	Reset()
 	Insert(rule string)
+	insert(rule string) error
 	FinishInsert()
 }
 
@@ -63,11 +64,13 @@ type mrsRuleStrategy interface {
 }
 
 type baseProvider struct {
-	behavior     P.RuleBehavior
-	strategy     atomic.Pointer[ruleStrategy]
-	compressOnly bool
-	mu           sync.Mutex
-	users        int
+	behavior        P.RuleBehavior
+	strategy        atomic.Pointer[ruleStrategy]
+	compressOnly    atomic.Bool
+	compressedCount atomic.Int64
+	parse           common.ParseRuleFunc
+	mu              sync.Mutex
+	users           int
 }
 
 func (bp *baseProvider) base() *baseProvider { return bp }
@@ -78,15 +81,15 @@ func providerBase(p P.RuleProvider) *baseProvider {
 
 func UseRuleProvider(p P.RuleProvider, where string) {
 	b := providerBase(p)
-	if b.compressOnly {
+	if b.compressOnly.Swap(false) {
 		log.Warnln("[Compress] rule provider [%s] also used in %s; keeping its matcher", p.Name(), where)
-		b.compressOnly = false
 	}
 }
 
 func InitRuleProvider(p P.RuleProvider, parse common.ParseRuleFunc) {
 	b := providerBase(p)
-	if b.compressOnly {
+	b.parse = parse
+	if b.compressOnly.Load() {
 		return
 	}
 	s := newStrategy(p.Behavior(), parse)
@@ -113,7 +116,7 @@ func (bp *baseProvider) Count() int {
 	if s := bp.strategy.Load(); s != nil {
 		return (*s).Count()
 	}
-	return 0
+	return int(bp.compressedCount.Load())
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
@@ -182,10 +185,17 @@ func newRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 	}
 
 	onUpdate := func(strategy ruleStrategy) {
-		if !rp.compressOnly {
-			rp.strategy.Store(&strategy)
-		}
+		rp.mu.Lock()
 		rp.fallback.Store(nil)
+		if !rp.compressOnly.Load() {
+			// A nested RULE-SET may have promoted this provider after parsing.
+			if strategy == nil {
+				rp.loadMatcher(&RuleSetProvider{rp})
+			} else {
+				rp.strategy.Store(&strategy)
+			}
+		}
+		rp.mu.Unlock()
 		tunnel.RuleUpdateCallback().Emit(rp)
 	}
 
@@ -193,7 +203,7 @@ func newRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 		rp.fallback.Store(&payload)
 	}
 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, bundleFile, func(bytes []byte) (ruleStrategy, error) {
-		if rp.compressOnly {
+		if rp.compressOnly.Load() {
 			return nil, nil
 		}
 		return rulesParse(bytes, newStrategy(behavior, parse), format)

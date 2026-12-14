@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rules/common"
 
 	"github.com/oschwald/maxminddb-golang"
@@ -28,21 +29,58 @@ type compressBuilder struct {
 	asns      map[string]bool
 	seen      map[string]bool
 	leftovers strings.Builder
+	classical classicalStrategy
 	sources   cacheMetadata
 }
 
-func (b *compressBuilder) add(line string) error {
+type skippedLines struct {
+	count int
+	first string
+}
+
+func (s *skippedLines) check(line string, err error) error {
+	if err == nil || err == trie.ErrDomainArenaFull {
+		return err
+	}
+	s.skip(line)
+	return nil
+}
+
+func (s *skippedLines) skip(line string) {
+	if s.count == 0 {
+		s.first = line
+	}
+	s.count++
+}
+
+func (s *skippedLines) warn(source string) {
+	if s.count > 0 {
+		log.Warnln("[Compress] %s: skipped %d invalid lines; first: %s", source, s.count, s.first)
+	}
+}
+
+func (b *compressBuilder) insertDomain(value string) error {
+	if err := checkDomainSlash(value); err != nil {
+		return err
+	}
+	return b.domains.Insert(value)
+}
+
+func (b *compressBuilder) add(line string, skipped *skippedLines) error {
 	tp, value, _, params := common.ParseRulePayload(line, false)
+	if value == "" || tp == "RULE-SET" || (value == "!" && (tp == "GEOSITE" || tp == "GEOIP" || tp == "IP-ASN")) {
+		skipped.skip(line)
+		return nil
+	}
+	original := line
 	switch tp {
-	case "IP-CIDR", "IP-CIDR6", "RULE-SET", "GEOIP", "IP-ASN":
+	case "IP-CIDR", "IP-CIDR6", "GEOIP", "IP-ASN":
 		if _, drop := common.ParseParams(params); drop {
 			b.sources.DroppedParams = true
 			line = tp + "," + value
 		}
 	}
 	switch tp {
-	case "RULE-SET":
-		return b.provider(value)
 	case "GEOSITE":
 		if b.sources.GeoSite == "" {
 			hash, err := geoHash(geodata.InitGeoSite, C.Path.GeoSite)
@@ -61,10 +99,13 @@ func (b *compressBuilder) add(line string) error {
 			if tp == "DOMAIN-SUFFIX" {
 				value = "+." + value
 			}
-			return b.domains.Insert(value)
+			return skipped.check(line, b.insertDomain(value))
+		}
+		if err := checkDomainSlash(value); err != nil {
+			return skipped.check(line, err)
 		}
 	case "IP-CIDR", "IP-CIDR6":
-		return b.ips.AddIpCidrForString(value)
+		return skipped.check(original, b.ips.AddIpCidrForString(value))
 	case "GEOIP":
 		code := strings.ToLower(value)
 		if code == "lan" {
@@ -73,7 +114,7 @@ func (b *compressBuilder) add(line string) error {
 		if b.codes == nil {
 			b.codes = make(map[string]bool)
 		}
-		if code != "private" && !strings.HasPrefix(code, "!") {
+		if !strings.HasPrefix(code, "!") {
 			b.codes[code] = true
 			return nil
 		}
@@ -81,16 +122,25 @@ func (b *compressBuilder) add(line string) error {
 		b.asns[value] = true
 		return nil
 	}
-	b.leftover(line)
+	if err := b.leftover(line); err != nil {
+		if _, syntaxErr := b.set.syntax(tp, value, "", params, nil); syntaxErr != nil {
+			return skipped.check(original, syntaxErr)
+		}
+		return err
+	}
 	return nil
 }
 
-func (b *compressBuilder) leftover(line string) {
+func (b *compressBuilder) leftover(line string) error {
 	if !b.seen[line] {
+		if err := b.classical.insert(line); err != nil {
+			return err
+		}
 		b.seen[line] = true
 		b.leftovers.WriteString(line)
 		b.leftovers.WriteByte('\n')
 	}
+	return nil
 }
 
 // The updater closes the shared mmap before rewriting it. Walk a snapshot
@@ -116,7 +166,7 @@ func (b *compressBuilder) geoIP() error {
 		b.sources.GeoIP = hash
 		return mmdb.NewIPReader(db).NetworksForCodes(b.codes, b.ips.AddIpCidr)
 	}
-	hash, err := geoIPHash()
+	hash, err := geoIPHash(geodata.InitGeoIP)
 	if err != nil {
 		return err
 	}
@@ -149,7 +199,9 @@ func (b *compressBuilder) ipASN() error {
 	r := mmdb.ASNReader{Reader: db}
 	for asn := range b.asns {
 		if strings.HasPrefix(asn, "!") || !r.CanEnumerate(asn) {
-			b.leftover("IP-ASN," + asn)
+			if err := b.leftover("IP-ASN," + asn); err != nil {
+				return err
+			}
 			delete(b.asns, asn)
 		}
 	}
@@ -164,6 +216,8 @@ func (b *compressBuilder) geoSite(code string) error {
 	if err != nil {
 		return err
 	}
+	var skipped skippedLines
+	defer skipped.warn("GEOSITE," + code)
 	for _, d := range domains {
 		var line string
 		switch d.Type {
@@ -178,7 +232,7 @@ func (b *compressBuilder) geoSite(code string) error {
 		default:
 			return fmt.Errorf("unsupported geosite domain type %v", d.Type)
 		}
-		if err := b.add(line); err != nil {
+		if err := b.add(line, &skipped); err != nil {
 			return err
 		}
 	}
@@ -186,67 +240,80 @@ func (b *compressBuilder) geoSite(code string) error {
 }
 
 func (b *compressBuilder) provider(name string) error {
-	if b.sources.Providers[name] != "" {
+	if _, ok := b.sources.Providers[name]; ok {
 		return nil
 	}
 	source, err := readSource(b.providers[name])
 	if err != nil {
 		return fmt.Errorf("rule set [%s]: %w", name, err)
 	}
-	b.sources.Providers[name] = source.hash()
+	fp := providerFingerprint{Hash: source.hash()}
+	var skipped skippedLines
+	defer skipped.warn("rule set [" + name + "]")
 	if source.format == P.MrsRule {
 		strategy, err := rulesParse(source.data, newStrategy(source.behavior, nil), source.format)
 		if err != nil {
 			return err
 		}
+		fp.Count = strategy.Count()
+		b.sources.Providers[name] = fp
 		switch s := strategy.(type) {
 		case *domainStrategy:
 			if s.domainSet != nil {
 				s.domainSet.Foreach(func(key string) bool {
-					err = b.domains.Insert(key)
+					err = skipped.check(key, b.insertDomain(key))
 					return err == nil
 				})
 			}
 		case *ipcidrStrategy:
-			s.cidrSet.Foreach(func(prefix netip.Prefix) bool {
-				err = b.ips.AddIpCidr(prefix)
-				return err == nil
-			})
+			if s.cidrSet != nil {
+				s.cidrSet.Foreach(func(prefix netip.Prefix) bool {
+					err = b.ips.AddIpCidr(prefix)
+					return err == nil
+				})
+			}
 		}
 		return err
 	}
-	add := b.add
-	switch source.behavior {
-	case P.Domain:
-		add = b.domains.Insert
-	case P.IPCIDR:
-		add = b.ips.AddIpCidrForString
-	}
-	if source.data == nil {
-		for _, line := range source.inline {
-			if line != "" {
-				if err := add(line); err != nil {
-					return err
-				}
-			}
+	parseErr := source.each(func(line string) {
+		if err != nil {
+			return
 		}
-	} else {
-		parseErr := parseRuleLines(source.data, source.format, func(line string) {
-			if err == nil {
-				err = add(line)
-			}
-		})
-		if parseErr != nil {
-			return parseErr
+		fp.Count++
+		switch source.behavior {
+		case P.Domain:
+			err = skipped.check(line, b.insertDomain(line))
+		case P.IPCIDR:
+			err = skipped.check(line, b.ips.AddIpCidrForString(line))
+		case P.Classical:
+			err = b.add(line, &skipped)
 		}
+	})
+	if parseErr != nil {
+		return parseErr
 	}
+	fp.Count -= skipped.count
+	b.sources.Providers[name] = fp
 	return err
 }
 
 func (b *compressBuilder) build() (*compressedMatcher, error) {
 	b.asns = make(map[string]bool)
+	b.classical.parse = b.set.parse
+	var skipped skippedLines
+	defer skipped.warn(b.set.name)
 	for _, line := range b.set.payload {
-		if err := b.add(line); err != nil {
+		tp, value, _, params := common.ParseRulePayload(line, false)
+		var err error
+		if tp == "RULE-SET" {
+			if _, drop := common.ParseParams(params); drop {
+				b.sources.DroppedParams = true
+			}
+			err = b.provider(value)
+		} else {
+			err = b.add(line, &skipped)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", line, err)
 		}
 	}
@@ -260,10 +327,7 @@ func (b *compressBuilder) build() (*compressedMatcher, error) {
 			return nil, err
 		}
 	}
-	m := &compressedMatcher{sources: b.sources}
-	if err := m.parseClassical(b.leftovers.String(), b.set.parse); err != nil {
-		return nil, err
-	}
+	m := &compressedMatcher{sources: b.sources, classical: b.classical}
 	if err := b.ips.Merge(); err != nil {
 		return nil, err
 	}
@@ -281,12 +345,9 @@ func (m *compressedMatcher) parseClassical(text string, parse common.ParseRuleFu
 	for text != "" {
 		var line string
 		line, text, _ = strings.Cut(text, "\n")
-		rule, err := m.classical.payloadToRule(line)
-		if err != nil {
+		if err := m.classical.insert(line); err != nil {
 			return fmt.Errorf("%s: %w", line, err)
 		}
-		m.classical.rules = append(m.classical.rules, rule)
-		m.classical.count++
 	}
 	return nil
 }

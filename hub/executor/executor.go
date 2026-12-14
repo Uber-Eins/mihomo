@@ -99,10 +99,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	}
 
 	closeSmart()
-	for _, stop := range stopCompression {
-		stop()
-	}
-	stopCompression = nil
+	closeCompression()
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
@@ -110,6 +107,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
+	for _, set := range cfg.CompressRules {
+		set.Prepare(cfg.RuleProviders)
+	}
 	previousDNS, _ := resolver.DefaultResolver.(dns.Resolvers)
 	currentDNS := updateDNS(cfg.DNS, cfg.General.IPv6)
 	seedDNSCache(currentDNS, previousDNS, cfg.Profile.StoreDNSCache)
@@ -571,7 +571,17 @@ func closeSmart() {
 	}
 }
 
+func closeCompression() {
+	for _, stop := range stopCompression {
+		stop()
+	}
+	stopCompression = nil
+}
+
 func Shutdown() {
+	mux.Lock()
+	closeCompression()
+	mux.Unlock()
 	outbound.ConfigureXraySideload("")
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()

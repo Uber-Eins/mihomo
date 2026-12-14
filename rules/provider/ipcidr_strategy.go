@@ -42,13 +42,17 @@ func (i *ipcidrStrategy) Reset() {
 }
 
 func (i *ipcidrStrategy) Insert(rule string) {
-	//err := i.trie.AddIpCidrForString(rule)
-	err := i.cidrSet.AddIpCidrForString(rule)
-	if err != nil {
+	if err := i.insert(rule); err != nil {
 		log.Warnln("invalid Ipcidr:[%s]", rule)
-	} else {
+	}
+}
+
+func (i *ipcidrStrategy) insert(rule string) error {
+	err := i.cidrSet.AddIpCidrForString(rule)
+	if err == nil {
 		i.count++
 	}
+	return err
 }
 
 func (i *ipcidrStrategy) FinishInsert() {

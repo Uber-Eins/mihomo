@@ -60,7 +60,8 @@ func getRules(w http.ResponseWriter, r *http.Request) {
 			}
 			rule = ruleWrapper.Unwrap() // unwrap RuleWrapper
 		}
-		if rule.RuleType() == constant.GEOIP || rule.RuleType() == constant.GEOSITE {
+		switch rule.RuleType() {
+		case constant.GEOIP, constant.GEOSITE, constant.RuleCompressed:
 			r.Size = rule.(constant.RuleGroup).GetRecodeSize()
 		}
 		rules = append(rules, r)

@@ -1,18 +1,54 @@
 package config_test
 
 import (
+	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCompressPayloadValidation(t *testing.T) {
+	defer C.SetHomeDir(C.Path.HomeDir())
+	C.SetHomeDir(t.TempDir())
+	parse := func(line string) (*config.Config, error) {
+		return executor.ParseWithBytes([]byte(fmt.Sprintf(`
+rule-providers:
+  ads: {type: inline, behavior: domain, payload: [ads.example]}
+compress-rules:
+  all:
+    format: mrs
+    path: ./compress/all
+    payload:
+      - GEOSITE,ads
+      - GEOIP,cn
+      - IP-ASN,42
+      - NOT,((GEOIP,us))
+      - %s
+      - RULE-SET,ads
+`, line)))
+	}
+	for _, line := range []string{"DOMIAN-SUFFIX,test", "MATCH", "SUB-RULE,(DOMAIN,test)", "DOMAIN-REGEX,[", "DOMAIN,a/b", "GEOSITE,", "OR,((RULE-SET,missing),(DOMAIN,test))"} {
+		_, err := parse(line)
+		require.ErrorContains(t, err, "compress-rules[all]", line)
+	}
+	cfg, err := parse("OR,((RULE-SET,ads),(DOMAIN,other.test))")
+	require.NoError(t, err)
+	require.Equal(t, 1, cfg.RuleProviders["ads"].Count())
+	for _, path := range []string{C.Path.GeoSite(), C.Path.GeoIP(), C.Path.MMDB(), C.Path.ASN()} {
+		_, err := os.Stat(path)
+		require.True(t, os.IsNotExist(err))
+	}
+}
 
 func TestParseCompressRules(t *testing.T) {
 	defer C.SetHomeDir(C.Path.HomeDir())

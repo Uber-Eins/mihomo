@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rules"
 	RP "github.com/metacubex/mihomo/rules/provider"
 	"github.com/metacubex/mihomo/tunnel"
@@ -37,6 +40,143 @@ func waitForSwap(t *testing.T, ready <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("compressed matcher was not published")
 	}
+}
+
+func TestCompressedInvalidLines(t *testing.T) {
+	dir := compressHome(t)
+	providers := map[string]P.RuleProvider{}
+	var payload []string
+	for name, tc := range map[string]struct {
+		behavior P.RuleBehavior
+		text     string
+	}{
+		"domains":   {P.Domain, "bad.test.\npath.test/foo\nok.test\n"},
+		"ips":       {P.IPCIDR, "bad\n10.0.0.0/99\n10.0.0.0/8\n"},
+		"classical": {P.Classical, "USER-AGENT,foo\nURL-REGEX,bar\nDOMAIN-REGEX,[\nDOMAIN,foo/bar\nDOMAIN-KEYWORD,tracker\n"},
+	} {
+		path := C.Path.Resolve(name + ".txt")
+		require.NoError(t, os.WriteFile(path, []byte(tc.text), 0644))
+		providers[name] = RP.NewRuleSetProvider(name, tc.behavior, P.TextRule, 0, resource.NewFileVehicle(path), nil, nil, rules.ParseRule)
+		payload = append(payload, "RULE-SET,"+name)
+	}
+	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: payload}}, providers, rules.ParseRule)
+	require.NoError(t, err)
+	ready := make(chan struct{})
+	events := log.Subscribe()
+	defer sets["all"].Start(providers, utils.NewCallback[P.RuleProvider](), func() { close(ready) })()
+	waitForSwap(t, ready)
+	log.Debugln("finished invalid-line test build")
+	log.UnSubscribe(events)
+	var warnings []string
+	for e := range events {
+		if e.LogLevel == log.WARNING && !strings.Contains(e.Payload, "matching sources") {
+			warnings = append(warnings, e.Payload)
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"[Compress] rule set [domains]: skipped 2 invalid lines; first: bad.test.",
+		"[Compress] rule set [ips]: skipped 2 invalid lines; first: bad",
+		"[Compress] rule set [classical]: skipped 4 invalid lines; first: USER-AGENT,foo",
+	}, warnings)
+	r := sets["all"].Rule("", true)
+	require.True(t, r.MatchDomain("ok.test"))
+	require.True(t, r.MatchDomain("tracker.test"))
+	require.False(t, r.MatchDomain("path.test/foo"))
+	require.True(t, r.MatchIp(netip.MustParseAddr("10.1.2.3")))
+	for _, p := range providers {
+		require.Equal(t, 1, p.Count())
+	}
+}
+
+func TestCompressedParts(t *testing.T) {
+	dir := compressHome(t)
+	providers := map[string]P.RuleProvider{"mixed": RP.NewInlineProvider("mixed", P.Classical, []string{
+		"NETWORK,tcp", "NOT,((DST-PORT,443))", "DOMAIN-KEYWORD,tracker", "IP-CIDR,10.0.0.0/8",
+	}, rules.ParseRule)}
+	cfg := map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: []string{
+		"RULE-SET,mixed", "NETWORK,tcp", "NOT,((GEOIP,lan))", "NOT,((DST-PORT,443))", "DOMAIN,inline.test", "GEOIP,lan",
+	}}}
+	sets, err := RP.ParseCompressRules(cfg, providers, rules.ParseRule)
+	require.NoError(t, err)
+	set := sets["all"]
+	set.Prepare(providers)
+	r := set.Rule("", true)
+	check := func() {
+		t.Helper()
+		require.True(t, r.MatchDomain("inline.test"))
+		require.True(t, r.MatchDomain("tracker.test"))
+		require.False(t, r.MatchDomain("other.test"))
+		require.True(t, r.MatchIp(netip.MustParseAddr("10.1.2.3")))
+		require.True(t, r.MatchIp(netip.MustParseAddr("192.168.0.1")))
+		require.False(t, r.MatchIp(netip.MustParseAddr("8.8.8.8")))
+		ok, _ := r.Match(&C.Metadata{NetWork: C.TCP}, C.RuleMatchHelper{})
+		require.True(t, ok)
+	}
+	check()
+	require.Zero(t, r.GetRecodeSize())
+	ready := make(chan struct{})
+	stop := set.Start(providers, utils.NewCallback[P.RuleProvider](), func() { close(ready) })
+	waitForSwap(t, ready)
+	stop()
+	check()
+	require.Nil(t, providers["mixed"].Strategy())
+	sets, err = RP.ParseCompressRules(cfg, providers, rules.ParseRule)
+	require.NoError(t, err)
+	sets["all"].Prepare(providers)
+	r = sets["all"].Rule("", true)
+	require.Positive(t, r.GetRecodeSize())
+	check()
+}
+
+func TestCompressedNestedRuntime(t *testing.T) {
+	dir := compressHome(t)
+	var calls atomic.Int32
+	parse := func(tp, value, target string, params []string, sub map[string][]C.Rule) (C.Rule, error) {
+		calls.Add(1)
+		return rules.ParseRule(tp, value, target, params, sub)
+	}
+	path := C.Path.Resolve("nested.txt")
+	require.NoError(t, os.WriteFile(path, []byte("DOMAIN,hit.test\n"), 0644))
+	p := RP.NewRuleSetProvider("nested", P.Classical, P.TextRule, 0, resource.NewFileVehicle(path), nil, nil, parse)
+	providers := map[string]P.RuleProvider{"nested": p}
+	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: []string{"RULE-SET,nested"}}}, providers, rules.ParseRule)
+	require.NoError(t, err)
+	RP.SetTunnel(tunnel.Tunnel)
+	defer RP.SetTunnel(nil)
+	defer tunnel.UpdateRules(tunnel.UpdateRules(nil, nil, providers))
+	sets["all"].Prepare(providers)
+	require.True(t, sets["all"].Rule("", true).MatchDomain("hit.test"))
+	require.Zero(t, calls.Load())
+	outer := RP.NewInlineProvider("outer", P.Classical, []string{"OR,((RULE-SET,nested),(DOMAIN,other.test))"}, rules.ParseRule)
+	events := log.Subscribe()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !outer.Match(&C.Metadata{Host: "hit.test"}, C.RuleMatchHelper{}) {
+				t.Error("nested rule did not match")
+			}
+		}()
+	}
+	wg.Wait()
+	log.Debugln("finished concurrent nested matches")
+	log.UnSubscribe(events)
+	warnings := 0
+	for e := range events {
+		if e.LogLevel == log.WARNING && strings.Contains(e.Payload, "[nested]") {
+			warnings++
+		}
+	}
+	require.Equal(t, 1, warnings)
+	require.Equal(t, int32(1), calls.Load())
+	ready := make(chan struct{})
+	defer sets["all"].Start(providers, utils.NewCallback[P.RuleProvider](), func() { close(ready) })()
+	waitForSwap(t, ready)
+	require.NotNil(t, p.Strategy())
+	require.NoError(t, os.WriteFile(path, []byte("DOMAIN,new.test\n"), 0644))
+	require.NoError(t, p.Update())
+	require.True(t, outer.Match(&C.Metadata{Host: "new.test"}, C.RuleMatchHelper{}))
 }
 
 func TestCompressedSources(t *testing.T) {
@@ -131,6 +271,9 @@ func TestCompressCacheAndUpdate(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, p.Update())
 		require.Nil(t, p.Strategy())
+		sets["all"].Prepare(providers)
+		require.True(t, sets["all"].Rule("", true).MatchDomain("first.test"))
+		require.Equal(t, 1, p.Count())
 		stop := sets["all"].Start(providers, updates, func() { ready <- struct{}{} })
 		waitForSwap(t, ready)
 		return sets["all"].Rule("REJECT", false), stop
@@ -141,6 +284,9 @@ func TestCompressCacheAndUpdate(t *testing.T) {
 	file := filepath.Join(dir, "domain.mrs")
 	stamp := time.Unix(100, 0)
 	require.NoError(t, os.Chtimes(file, stamp, stamp))
+	p = RP.NewRuleSetProvider("list", P.Domain, P.TextRule, 0, resource.NewFileVehicle(path), nil, nil, rules.ParseRule)
+	providers["list"] = p
+	require.Zero(t, p.Count())
 	rule, stop := start()
 	defer stop()
 	require.Zero(t, parsed.Load())
@@ -159,6 +305,53 @@ func TestCompressCacheAndUpdate(t *testing.T) {
 	require.False(t, matches("first.test"))
 	require.True(t, matches("second.test"))
 	require.Nil(t, p.Strategy())
+
+	events := log.Subscribe()
+	defer log.UnSubscribe(events)
+	require.NoError(t, os.Remove(path))
+	updates.Emit(p)
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.LogLevel == log.ERROR && strings.Contains(event.Payload, "rule set [list]") {
+				require.True(t, matches("second.test"))
+				return
+			}
+		case <-deadline:
+			t.Fatal("missing provider did not fail the rebuild")
+		}
+	}
+}
+
+func TestCompressedFirstFetch(t *testing.T) {
+	dir := compressHome(t)
+	path := C.Path.Resolve("domains.txt")
+	p := RP.NewRuleSetProvider("list", P.Domain, P.TextRule, 0, resource.NewFileVehicle(path), []string{"old.test"}, nil, rules.ParseRule)
+	providers := map[string]P.RuleProvider{"list": p}
+	cfg := map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: []string{"RULE-SET,list"}}}
+	RP.SetTunnel(tunnel.Tunnel)
+	defer RP.SetTunnel(nil)
+	updates := tunnel.Tunnel.RuleUpdateCallback()
+	ready := make(chan struct{}, 1)
+	sets, err := RP.ParseCompressRules(cfg, providers, rules.ParseRule)
+	require.NoError(t, err)
+	stop := sets["all"].Start(providers, updates, func() { ready <- struct{}{} })
+	waitForSwap(t, ready)
+	stop()
+	sets, err = RP.ParseCompressRules(cfg, providers, rules.ParseRule)
+	require.NoError(t, err)
+	set := sets["all"]
+	set.Prepare(providers)
+	r := set.Rule("", true)
+	require.Equal(t, 1, r.GetRecodeSize())
+	require.True(t, r.MatchDomain("old.test"))
+	require.NoError(t, os.WriteFile(path, []byte("new.test\n"), 0644))
+	require.NoError(t, p.Update())
+	defer set.Start(providers, updates, func() { ready <- struct{}{} })()
+	waitForSwap(t, ready)
+	require.False(t, r.MatchDomain("old.test"))
+	require.True(t, r.MatchDomain("new.test"))
 }
 
 func TestCompressedFallback(t *testing.T) {
@@ -186,13 +379,14 @@ func TestCompressedFallback(t *testing.T) {
 	building, resume := make(chan struct{}), make(chan struct{}, 1)
 	parse := func(tp, payload, target string, params []string, sub map[string][]C.Rule) (C.Rule, error) {
 		if tp == "DOMAIN-KEYWORD" {
-			if parses.Add(1) == 1 {
+			switch parses.Add(1) {
+			case 2:
 				writeSite("built.test")
 				shared, err := geodata.LoadGeoSiteMatcher("local@ads")
 				require.NoError(t, err)
 				require.True(t, shared.ApplyDomain("built.test"))
 				payload = "fallback-only"
-			} else {
+			case 3:
 				close(building)
 				<-resume
 			}
@@ -224,7 +418,7 @@ func TestCompressedFallback(t *testing.T) {
 	resume <- struct{}{}
 	waitForSwap(t, ready)
 	require.Nil(t, p.Strategy())
-	require.Zero(t, p.Count())
+	require.Equal(t, 1, p.Count())
 	require.True(t, rule.MatchDomain("source.test"))
 	require.False(t, rule.MatchDomain("cold.test"))
 	require.True(t, rule.MatchDomain("built.test"))
@@ -241,13 +435,15 @@ func TestCompressedGeoIP(t *testing.T) {
 	write := func(first byte) {
 		data, err := proto.Marshal(&router.GeoIPList{Entry: []*router.GeoIP{{
 			CountryCode: "XX", Cidr: []*router.CIDR{{Ip: []byte{first, 0, 0, 0}, Prefix: 8}},
+		}, {
+			CountryCode: "PRIVATE", Cidr: []*router.CIDR{{Ip: []byte{192, 168, 0, 0}, Prefix: 16}},
 		}}})
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(C.Path.GeoIP(), data, 0644))
 	}
 	write(11)
 	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"ip": {
-		Path: dir, Format: "mrs", Payload: []string{"GEOIP,XX,src"},
+		Path: dir, Format: "mrs", Payload: []string{"GEOIP,XX,src", "GEOIP,private"},
 	}}, nil, rules.ParseRule)
 	require.NoError(t, err)
 	ready := make(chan struct{}, 1)
@@ -256,7 +452,8 @@ func TestCompressedGeoIP(t *testing.T) {
 	rule := sets["ip"].Rule("DIRECT", false)
 	old := netip.MustParseAddr("11.0.0.1")
 	require.True(t, rule.MatchIp(old))
-	require.Equal(t, 1, RP.CompressedCount("ip"))
+	require.True(t, rule.MatchIp(netip.MustParseAddr("192.168.0.1")))
+	require.Equal(t, 2, RP.CompressedCount("ip"))
 	text, err := os.ReadFile(filepath.Join(dir, "classical.txt"))
 	require.NoError(t, err)
 	require.Empty(t, text)
@@ -291,7 +488,7 @@ func TestCompressedMMDB(t *testing.T) {
 		t.Run(tc.kind, func(t *testing.T) {
 			path, reload := C.Path.MMDB(), mmdb.ReloadIP
 			payload := []string{"GEOIP,XX", "GEOIP,lan,src", "GEOIP,!yy", "GEOIP,private"}
-			leftovers := "GEOIP,lan\nGEOIP,!yy\nGEOIP,private\n"
+			leftovers := "GEOIP,lan\nGEOIP,!yy\n"
 			if tc.kind == "GeoLite2-ASN" || tc.kind == "ipinfo generic_asn_free.mmdb" {
 				path, reload = C.Path.ASN(), mmdb.ReloadASN
 				payload, leftovers = []string{"IP-ASN,42,no-resolve"}, ""
