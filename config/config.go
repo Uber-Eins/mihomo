@@ -222,6 +222,7 @@ type Config struct {
 	Listeners     map[string]C.InboundListener
 	Providers     map[string]P.ProxyProvider
 	RuleProviders map[string]P.RuleProvider
+	CompressRules R.Parser
 	Tunnels       []LC.Tunnel
 	Sniffer       *sniffer.Config
 	TLS           *TLS
@@ -473,24 +474,25 @@ type RawConfig struct {
 	LgbmUpdateInterval            int                     `yaml:"lgbm-update-interval" json:"lgbm-update-interval"`
 	LgbmUrl                       string                  `yaml:"lgbm-url" json:"lgbm-url"`
 
-	ProxyProvider map[string]map[string]any `yaml:"proxy-providers" json:"proxy-providers"`
-	RuleProvider  map[string]map[string]any `yaml:"rule-providers" json:"rule-providers"`
-	Proxy         []map[string]any          `yaml:"proxies" json:"proxies"`
-	ProxyGroup    []map[string]any          `yaml:"proxy-groups" json:"proxy-groups"`
-	Rule          []string                  `yaml:"rules" json:"rule"`
-	SubRules      map[string][]string       `yaml:"sub-rules" json:"sub-rules"`
-	Listeners     []map[string]any          `yaml:"listeners" json:"listeners"`
-	Hosts         map[string]any            `yaml:"hosts" json:"hosts"`
-	DNS           RawDNS                    `yaml:"dns" json:"dns"`
-	NTP           RawNTP                    `yaml:"ntp" json:"ntp"`
-	Tun           RawTun                    `yaml:"tun" json:"tun"`
-	TuicServer    RawTuicServer             `yaml:"tuic-server" json:"tuic-server"`
-	IPTables      RawIPTables               `yaml:"iptables" json:"iptables"`
-	Experimental  RawExperimental           `yaml:"experimental" json:"experimental"`
-	Profile       RawProfile                `yaml:"profile" json:"profile"`
-	GeoXUrl       RawGeoXUrl                `yaml:"geox-url" json:"geox-url"`
-	Sniffer       RawSniffer                `yaml:"sniffer" json:"sniffer"`
-	TLS           RawTLS                    `yaml:"tls" json:"tls"`
+	ProxyProvider map[string]map[string]any    `yaml:"proxy-providers" json:"proxy-providers"`
+	RuleProvider  map[string]map[string]any    `yaml:"rule-providers" json:"rule-providers"`
+	CompressRules map[string]RP.CompressConfig `yaml:"compress-rules" json:"compress-rules"`
+	Proxy         []map[string]any             `yaml:"proxies" json:"proxies"`
+	ProxyGroup    []map[string]any             `yaml:"proxy-groups" json:"proxy-groups"`
+	Rule          []string                     `yaml:"rules" json:"rule"`
+	SubRules      map[string][]string          `yaml:"sub-rules" json:"sub-rules"`
+	Listeners     []map[string]any             `yaml:"listeners" json:"listeners"`
+	Hosts         map[string]any               `yaml:"hosts" json:"hosts"`
+	DNS           RawDNS                       `yaml:"dns" json:"dns"`
+	NTP           RawNTP                       `yaml:"ntp" json:"ntp"`
+	Tun           RawTun                       `yaml:"tun" json:"tun"`
+	TuicServer    RawTuicServer                `yaml:"tuic-server" json:"tuic-server"`
+	IPTables      RawIPTables                  `yaml:"iptables" json:"iptables"`
+	Experimental  RawExperimental              `yaml:"experimental" json:"experimental"`
+	Profile       RawProfile                   `yaml:"profile" json:"profile"`
+	GeoXUrl       RawGeoXUrl                   `yaml:"geox-url" json:"geox-url"`
+	Sniffer       RawSniffer                   `yaml:"sniffer" json:"sniffer"`
+	TLS           RawTLS                       `yaml:"tls" json:"tls"`
 
 	ClashForAndroid RawClashForAndroid `yaml:"clash-for-android" json:"clash-for-android"`
 }
@@ -726,13 +728,17 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.RuleProviders = ruleProviders
 
-	subRules, err := parseSubRules(rawCfg, proxies, ruleProviders)
+	config.CompressRules, err = RP.ParseCompressRules(rawCfg.CompressRules, ruleProviders, R.ParseRule)
+	if err != nil {
+		return nil, err
+	}
+	subRules, err := parseSubRules(rawCfg, proxies, ruleProviders, config.CompressRules)
 	if err != nil {
 		return nil, err
 	}
 	config.SubRules = subRules
 
-	rules, err := parseRules(rawCfg.Rule, proxies, ruleProviders, subRules, "rules")
+	rules, err := parseRules(rawCfg.Rule, proxies, ruleProviders, subRules, "rules", config.CompressRules)
 	if err != nil {
 		return nil, err
 	}
@@ -746,7 +752,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 
 	parseIPV6(rawCfg) // must before DNS and Tun
 
-	dnsCfg, err := parseDNS(rawCfg, ruleProviders)
+	dnsCfg, err := parseDNS(rawCfg, config)
 	if err != nil {
 		return nil, err
 	}
@@ -774,9 +780,23 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		}
 	}
 
-	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, ruleProviders)
+	config.Sniffer, err = parseSniffer(rawCfg.Sniffer, config)
 	if err != nil {
 		return nil, err
+	}
+
+	for _, name := range rawCfg.Tun.RouteAddressSet {
+		if p := ruleProviders[name]; p != nil {
+			RP.UseRuleProvider(p, "tun.route-address-set")
+		}
+	}
+	for _, name := range rawCfg.Tun.RouteExcludeAddressSet {
+		if p := ruleProviders[name]; p != nil {
+			RP.UseRuleProvider(p, "tun.route-exclude-address-set")
+		}
+	}
+	for _, p := range ruleProviders {
+		RP.InitRuleProvider(p, R.ParseRule)
 	}
 
 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
@@ -1068,7 +1088,7 @@ func parseRuleProviders(cfg *RawConfig) (ruleProviders map[string]P.RuleProvider
 	ruleProviders = map[string]P.RuleProvider{}
 	// parse rule provider
 	for name, mapping := range cfg.RuleProvider {
-		rp, err := RP.ParseRuleProvider(name, mapping, R.ParseRule, RB.MakeBundleFile)
+		rp, err := RP.ParseRuleProviderSource(name, mapping, R.ParseRule, RB.MakeBundleFile)
 		if err != nil {
 			return nil, err
 		}
@@ -1078,7 +1098,7 @@ func parseRuleProviders(cfg *RawConfig) (ruleProviders map[string]P.RuleProvider
 	return
 }
 
-func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider) (subRules map[string][]C.Rule, err error) {
+func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, parser R.Parser) (subRules map[string][]C.Rule, err error) {
 	subRules = map[string][]C.Rule{}
 	for name := range cfg.SubRules {
 		subRules[name] = make([]C.Rule, 0)
@@ -1088,7 +1108,7 @@ func parseSubRules(cfg *RawConfig, proxies map[string]C.Proxy, ruleProviders map
 			return nil, fmt.Errorf("sub-rule name is empty")
 		}
 		var rules []C.Rule
-		rules, err = parseRules(rawRules, proxies, ruleProviders, subRules, fmt.Sprintf("sub-rules[%s]", name))
+		rules, err = parseRules(rawRules, proxies, ruleProviders, subRules, fmt.Sprintf("sub-rules[%s]", name), parser)
 		if err != nil {
 			return nil, err
 		}
@@ -1141,7 +1161,7 @@ func verifySubRuleCircularReferences(n string, subRules map[string][]C.Rule, arr
 	return nil
 }
 
-func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string) ([]C.Rule, error) {
+func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders map[string]P.RuleProvider, subRules map[string][]C.Rule, format string, parser R.Parser) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	// parse rules
@@ -1159,7 +1179,7 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 			}
 		}
 
-		parsed, parseErr := R.ParseRule(tp, payload, target, params, subRules)
+		parsed, parseErr := parser.ParseRule(tp, payload, target, params, subRules)
 		if parseErr != nil {
 			return nil, fmt.Errorf("%s[%d] [%s] error: %s", format, idx, line, parseErr.Error())
 		}
@@ -1168,6 +1188,7 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders 
 			if _, ok := ruleProviders[name]; !ok {
 				return nil, fmt.Errorf("%s[%d] [%s] error: rule set [%s] not found", format, idx, line, name)
 			}
+			RP.UseRuleProvider(ruleProviders[name], fmt.Sprintf("%s[%d]", format, idx))
 		}
 
 		if format == "rules" { // only wrap top level rules
@@ -1386,7 +1407,7 @@ func parsePureDNSServer(server string) string {
 	}
 }
 
-func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapterName string, ruleProviders map[string]P.RuleProvider, respectRules bool, preferH3 bool) ([]dns.Policy, error) {
+func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapterName string, config *Config, respectRules bool, preferH3 bool) ([]dns.Policy, error) {
 	var policy []dns.Policy
 
 	for pair := nsPolicy.Oldest(); pair != nil; pair = pair.Next() {
@@ -1399,47 +1420,23 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 		if err != nil {
 			return nil, err
 		}
-		kLower := strings.ToLower(k)
-		if strings.Contains(kLower, ",") {
-			if strings.HasPrefix(kLower, "geosite:") {
-				subkeys := strings.Split(k, ":")
-				subkeys = subkeys[1:]
-				subkeys = strings.Split(subkeys[0], ",")
-				for _, subkey := range subkeys {
-					newKey := "geosite:" + subkey
-					policy = append(policy, dns.Policy{Domain: newKey, NameServers: nameservers})
-				}
-			} else if strings.HasPrefix(kLower, "rule-set:") {
-				subkeys := strings.Split(k, ":")
-				subkeys = subkeys[1:]
-				subkeys = strings.Split(subkeys[0], ",")
-				for _, subkey := range subkeys {
-					newKey := "rule-set:" + subkey
-					policy = append(policy, dns.Policy{Domain: newKey, NameServers: nameservers})
-				}
-			} else {
-				subkeys := strings.Split(k, ",")
-				for _, subkey := range subkeys {
-					policy = append(policy, dns.Policy{Domain: subkey, NameServers: nameservers})
-				}
+		prefix := ""
+		if kind, names, ok := strings.Cut(k, ":"); ok {
+			switch strings.ToLower(kind) {
+			case "geosite", "rule-set", "rule-compressed":
+				prefix, k = strings.ToLower(kind)+":", names
 			}
-		} else {
-			if strings.HasPrefix(kLower, "geosite:") {
-				policy = append(policy, dns.Policy{Domain: "geosite:" + k[8:], NameServers: nameservers})
-			} else if strings.HasPrefix(kLower, "rule-set:") {
-				policy = append(policy, dns.Policy{Domain: "rule-set:" + k[9:], NameServers: nameservers})
-			} else {
-				policy = append(policy, dns.Policy{Domain: k, NameServers: nameservers})
-			}
+		}
+		for _, name := range strings.Split(k, ",") {
+			policy = append(policy, dns.Policy{Domain: prefix + name, NameServers: nameservers})
 		}
 	}
 
 	for idx, p := range policy {
 		domain, nameservers := p.Domain, p.NameServers
 
-		if strings.HasPrefix(domain, "rule-set:") {
-			domainSetName := domain[9:]
-			matcher, err := parseDomainRuleSet(domainSetName, adapterName, ruleProviders)
+		if kind, name, ok := ruleSetNames(domain); ok {
+			matcher, err := config.ruleSetMatcher(kind, name, adapterName, P.Domain)
 			if err != nil {
 				return nil, err
 			}
@@ -1461,7 +1458,7 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 	return policy, nil
 }
 
-func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
+func parseDNS(rawCfg *RawConfig, config *Config) (*DNS, error) {
 	cfg := rawCfg.DNS
 	if cfg.Enable && len(cfg.NameServer) == 0 {
 		return nil, fmt.Errorf("if DNS configuration is turned on, NameServer cannot be empty")
@@ -1503,7 +1500,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		return nil, err
 	}
 
-	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, "dns.nameserver-policy", ruleProviders, cfg.RespectRules, cfg.PreferH3); err != nil {
+	if dnsCfg.NameServerPolicy, err = parseNameServerPolicy(cfg.NameServerPolicy, "dns.nameserver-policy", config, cfg.RespectRules, cfg.PreferH3); err != nil {
 		return nil, err
 	}
 
@@ -1511,7 +1508,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		return nil, err
 	}
 
-	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, "dns.proxy-server-nameserver-policy", ruleProviders, false, cfg.PreferH3); err != nil {
+	if dnsCfg.ProxyServerPolicy, err = parseNameServerPolicy(cfg.ProxyServerNameserverPolicy, "dns.proxy-server-nameserver-policy", config, false, cfg.PreferH3); err != nil {
 		return nil, err
 	}
 	if len(dnsCfg.ProxyServerPolicy) != 0 && len(dnsCfg.ProxyServerNameserver) == 0 {
@@ -1582,13 +1579,13 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 		skipper := &fakeip.Skipper{Mode: cfg.FakeIPFilterMode}
 
 		if cfg.FakeIPFilterMode == C.FilterRule {
-			rules, err := parseFakeIPRules(cfg.FakeIPFilter, ruleProviders)
+			rules, err := parseFakeIPRules(cfg.FakeIPFilter, config)
 			if err != nil {
 				return nil, err
 			}
 			skipper.Rules = rules
 		} else {
-			host, err := parseDomain(cfg.FakeIPFilter, fakeIPDomainSetBuilder, "dns.fake-ip-filter", ruleProviders)
+			host, err := parseDomain(cfg.FakeIPFilter, fakeIPDomainSetBuilder, "dns.fake-ip-filter", config)
 			if err != nil {
 				return nil, err
 			}
@@ -1684,7 +1681,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
 	return dnsCfg, nil
 }
 
-func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider) ([]C.Rule, error) {
+func parseFakeIPRules(rawRules []string, config *Config) ([]C.Rule, error) {
 	var rules []C.Rule
 
 	for idx, line := range rawRules {
@@ -1696,9 +1693,10 @@ func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider
 		}
 
 		if tp == "RULE-SET" {
-			if rp, ok := ruleProviders[payload]; !ok {
+			if rp, ok := config.RuleProviders[payload]; !ok {
 				return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set '%s' not found", idx, line, payload)
 			} else {
+				RP.UseRuleProvider(rp, "dns.fake-ip-filter")
 				switch rp.Behavior() {
 				case P.IPCIDR:
 					return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: rule-set behavior is %s, must be domain or classical", idx, line, rp.Behavior())
@@ -1709,7 +1707,7 @@ func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider
 			}
 		}
 
-		parsed, err := R.ParseRule(tp, payload, action, params, nil)
+		parsed, err := config.CompressRules.ParseRule(tp, payload, action, params, nil)
 		if err != nil {
 			return nil, fmt.Errorf("dns.fake-ip-filter[%d] [%s] error: %w", idx, line, err)
 		}
@@ -1726,7 +1724,7 @@ func parseFakeIPRules(rawRules []string, ruleProviders map[string]P.RuleProvider
 
 func isDomainRule(rt C.RuleType) bool {
 	switch rt {
-	case C.Domain, C.DomainSuffix, C.DomainKeyword, C.DomainRegex, C.DomainWildcard, C.GEOSITE, C.RuleSet:
+	case C.Domain, C.DomainSuffix, C.DomainKeyword, C.DomainRegex, C.DomainWildcard, C.GEOSITE, C.RuleSet, C.RuleCompressed:
 		return true
 	default:
 		return false
@@ -1837,7 +1835,7 @@ func parseTuicServer(rawTuic RawTuicServer, general *General) error {
 	return nil
 }
 
-func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider) (*sniffer.Config, error) {
+func parseSniffer(snifferRaw RawSniffer, config *Config) (*sniffer.Config, error) {
 	snifferConfig := &sniffer.Config{
 		Enable:          snifferRaw.Enable,
 		ForceDnsMapping: snifferRaw.ForceDnsMapping,
@@ -1900,25 +1898,25 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 
 	snifferConfig.Sniffers = loadSniffer
 
-	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", ruleProviders)
+	forceDomain, err := parseDomain(snifferRaw.ForceDomain, nil, "sniffer.force-domain", config)
 	if err != nil {
 		return nil, err
 	}
 	snifferConfig.ForceDomain = forceDomain
 
-	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, nil, "sniffer.skip-src-address", ruleProviders)
+	skipSrcAddress, err := parseIPCIDR(snifferRaw.SkipSrcAddress, nil, "sniffer.skip-src-address", config)
 	if err != nil {
 		return nil, fmt.Errorf("error in skip-src-address, error:%w", err)
 	}
 	snifferConfig.SkipSrcAddress = skipSrcAddress
 
-	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, nil, "sniffer.skip-dst-address", ruleProviders)
+	skipDstAddress, err := parseIPCIDR(snifferRaw.SkipDstAddress, nil, "sniffer.skip-dst-address", config)
 	if err != nil {
 		return nil, fmt.Errorf("error in skip-dst-address, error:%w", err)
 	}
 	snifferConfig.SkipDstAddress = skipDstAddress
 
-	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", ruleProviders)
+	skipDomain, err := parseDomain(snifferRaw.SkipDomain, nil, "sniffer.skip-domain", config)
 	if err != nil {
 		return nil, err
 	}
@@ -1927,7 +1925,13 @@ func parseSniffer(snifferRaw RawSniffer, ruleProviders map[string]P.RuleProvider
 	return snifferConfig, nil
 }
 
-func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string, ruleProviders map[string]P.RuleProvider) (matchers []C.IpMatcher, err error) {
+func ruleSetNames(value string) (string, string, bool) {
+	kind, names, ok := strings.Cut(value, ":")
+	kind = strings.ToLower(kind)
+	return kind, names, ok && (kind == "rule-set" || kind == "rule-compressed")
+}
+
+func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string, config *Config) (matchers []C.IpMatcher, err error) {
 	var matcher C.IpMatcher
 	for _, ipcidr := range addresses {
 		ipcidrLower := strings.ToLower(ipcidr)
@@ -1942,12 +1946,9 @@ func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string
 				}
 				matchers = append(matchers, matcher)
 			}
-		} else if strings.HasPrefix(ipcidrLower, "rule-set:") {
-			subkeys := strings.Split(ipcidr, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, domainSetName := range subkeys {
-				matcher, err = parseIPRuleSet(domainSetName, adapterName, ruleProviders)
+		} else if kind, names, ok := ruleSetNames(ipcidr); ok {
+			for _, name := range strings.Split(names, ",") {
+				matcher, err = config.ruleSetMatcher(kind, name, adapterName, P.IPCIDR)
 				if err != nil {
 					return nil, err
 				}
@@ -1974,7 +1975,7 @@ func parseIPCIDR(addresses []string, cidrSet *cidr.IpCidrSet, adapterName string
 	return
 }
 
-func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adapterName string, ruleProviders map[string]P.RuleProvider) (matchers []C.DomainMatcher, err error) {
+func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adapterName string, config *Config) (matchers []C.DomainMatcher, err error) {
 	var matcher C.DomainMatcher
 	for idx, domain := range domains {
 		domainLower := strings.ToLower(domain)
@@ -1989,12 +1990,9 @@ func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adap
 				}
 				matchers = append(matchers, matcher)
 			}
-		} else if strings.HasPrefix(domainLower, "rule-set:") {
-			subkeys := strings.Split(domain, ":")
-			subkeys = subkeys[1:]
-			subkeys = strings.Split(subkeys[0], ",")
-			for _, domainSetName := range subkeys {
-				matcher, err = parseDomainRuleSet(domainSetName, adapterName, ruleProviders)
+		} else if kind, names, ok := ruleSetNames(domain); ok {
+			for _, name := range strings.Split(names, ",") {
+				matcher, err = config.ruleSetMatcher(kind, name, adapterName, P.Domain)
 				if err != nil {
 					return nil, fmt.Errorf("%s[%d] %q: %w", adapterName, idx, domain, err)
 				}
@@ -2017,32 +2015,28 @@ func parseDomain(domains []string, domainSetBuilder *trie.DomainSetBuilder, adap
 	return
 }
 
-func parseIPRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.IpMatcher, error) {
-	if rp, ok := ruleProviders[domainSetName]; !ok {
-		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
-	} else {
-		switch rp.Behavior() {
-		case P.Domain:
-			return nil, fmt.Errorf("rule provider type error, expect ipcidr,actual %s", rp.Behavior())
-		case P.Classical:
-			log.Warnln("%s provider is %s, only matching it contain ip rule", rp.Name(), rp.Behavior())
-		default:
-		}
-	}
-	return RP.NewRuleSet(domainSetName, adapterName, false, true)
+type ruleSetMatcher interface {
+	C.DomainMatcher
+	C.IpMatcher
 }
 
-func parseDomainRuleSet(domainSetName string, adapterName string, ruleProviders map[string]P.RuleProvider) (C.DomainMatcher, error) {
-	if rp, ok := ruleProviders[domainSetName]; !ok {
-		return nil, fmt.Errorf("not found rule-set: %s", domainSetName)
-	} else {
-		switch rp.Behavior() {
-		case P.IPCIDR:
-			return nil, fmt.Errorf("rule provider type error, expect domain,actual %s", rp.Behavior())
-		case P.Classical:
-			log.Warnln("%s provider is %s, only matching it contain domain rule", rp.Name(), rp.Behavior())
-		default:
+func (config *Config) ruleSetMatcher(kind, name, adapter string, behavior P.RuleBehavior) (ruleSetMatcher, error) {
+	if kind == "rule-compressed" {
+		set := config.CompressRules[name]
+		if set == nil {
+			return nil, fmt.Errorf("not found rule-compressed: %s", name)
 		}
+		return set.Rule(adapter, true), nil
 	}
-	return RP.NewRuleSet(domainSetName, adapterName, false, true)
+	rp := config.RuleProviders[name]
+	if rp == nil {
+		return nil, fmt.Errorf("not found rule-set: %s", name)
+	}
+	if rp.Behavior() == P.Classical {
+		log.Warnln("%s provider is %s, only matching %s rules in %s", name, rp.Behavior(), behavior, adapter)
+	} else if rp.Behavior() != behavior {
+		return nil, fmt.Errorf("rule provider type error, expect %s,actual %s", strings.ToLower(behavior.String()), rp.Behavior())
+	}
+	RP.UseRuleProvider(rp, adapter)
+	return RP.NewRuleSet(name, adapter, false, true)
 }

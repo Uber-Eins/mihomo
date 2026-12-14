@@ -10,6 +10,13 @@ import (
 )
 
 func ParseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule) (parsed C.Rule, parseErr error) {
+	return Parser(nil).ParseRule(tp, payload, target, params, subRules)
+}
+
+// Parser binds compressed rules to the configuration that owns their matchers.
+type Parser map[string]*RP.CompressedSet
+
+func (p Parser) ParseRule(tp, payload, target string, params []string, subRules map[string][]C.Rule) (parsed C.Rule, parseErr error) {
 	if tp != "MATCH" && payload == "" { // only MATCH allowed doesn't contain payload
 		return nil, fmt.Errorf("missing subsequent parameters: %s", tp)
 	}
@@ -82,13 +89,23 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 	case "REMATCH-NAME":
 		parsed, parseErr = RC.NewRematchName(payload, target)
 	case "SUB-RULE":
-		parsed, parseErr = logic.NewSubRule(payload, target, subRules, ParseRule)
+		parsed, parseErr = logic.NewSubRule(payload, target, subRules, p.ParseRule)
 	case "AND":
-		parsed, parseErr = logic.NewAND(payload, target, ParseRule)
+		parsed, parseErr = logic.NewAND(payload, target, p.ParseRule)
 	case "OR":
-		parsed, parseErr = logic.NewOR(payload, target, ParseRule)
+		parsed, parseErr = logic.NewOR(payload, target, p.ParseRule)
 	case "NOT":
-		parsed, parseErr = logic.NewNOT(payload, target, ParseRule)
+		parsed, parseErr = logic.NewNOT(payload, target, p.ParseRule)
+	case "RULE-COMPRESSED":
+		set := p[payload]
+		if set == nil {
+			return nil, fmt.Errorf("compressed rule set [%s] not found", payload)
+		}
+		isSrc, noResolve := RC.ParseParams(params)
+		if isSrc {
+			return nil, fmt.Errorf("RULE-COMPRESSED does not support src")
+		}
+		parsed = set.Rule(target, noResolve)
 	case "RULE-SET":
 		isSrc, noResolve := RC.ParseParams(params)
 		parsed, parseErr = RP.NewRuleSet(payload, target, isSrc, noResolve)

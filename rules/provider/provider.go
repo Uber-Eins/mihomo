@@ -7,6 +7,8 @@ import (
 	"io"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/pool"
@@ -14,6 +16,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/rules/common"
 )
 
@@ -60,8 +63,42 @@ type mrsRuleStrategy interface {
 }
 
 type baseProvider struct {
-	behavior P.RuleBehavior
-	strategy ruleStrategy
+	behavior     P.RuleBehavior
+	strategy     atomic.Pointer[ruleStrategy]
+	compressOnly bool
+	mu           sync.Mutex
+	users        int
+}
+
+func (bp *baseProvider) base() *baseProvider { return bp }
+
+func providerBase(p P.RuleProvider) *baseProvider {
+	return p.(interface{ base() *baseProvider }).base()
+}
+
+func UseRuleProvider(p P.RuleProvider, where string) {
+	b := providerBase(p)
+	if b.compressOnly {
+		log.Warnln("[Compress] rule provider [%s] also used in %s; keeping its matcher", p.Name(), where)
+		b.compressOnly = false
+	}
+}
+
+func InitRuleProvider(p P.RuleProvider, parse common.ParseRuleFunc) {
+	b := providerBase(p)
+	if b.compressOnly {
+		return
+	}
+	s := newStrategy(p.Behavior(), parse)
+	switch p := p.(type) {
+	case *InlineProvider:
+		s = rulesParseInline(p.payload, s)
+	case *RuleSetProvider:
+		if payload := p.fallback.Load(); payload != nil {
+			s = rulesParseInline(*payload, s)
+		}
+	}
+	b.strategy.Store(&s)
 }
 
 func (bp *baseProvider) Type() P.ProviderType {
@@ -73,21 +110,29 @@ func (bp *baseProvider) Behavior() P.RuleBehavior {
 }
 
 func (bp *baseProvider) Count() int {
-	return bp.strategy.Count()
+	if s := bp.strategy.Load(); s != nil {
+		return (*s).Count()
+	}
+	return 0
 }
 
 func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	return bp.strategy != nil && bp.strategy.Match(metadata, helper)
+	s := bp.strategy.Load()
+	return s != nil && (*s).Match(metadata, helper)
 }
 
 func (bp *baseProvider) Strategy() any {
-	return bp.strategy
+	if s := bp.strategy.Load(); s != nil {
+		return *s
+	}
+	return nil
 }
 
 type ruleSetProvider struct {
 	baseProvider
 	*resource.Fetcher[ruleStrategy]
-	format P.RuleFormat
+	format   P.RuleFormat
+	fallback atomic.Pointer[[]string]
 }
 
 type RuleSetProvider struct {
@@ -110,7 +155,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
 			Behavior:    rp.behavior.String(),
 			Format:      rp.format.String(),
 			Name:        rp.Fetcher.Name(),
-			RuleCount:   rp.strategy.Count(),
+			RuleCount:   rp.Count(),
 			Type:        rp.Type().String(),
 			UpdatedAt:   rp.UpdatedAt(),
 			VehicleType: rp.VehicleType().String(),
@@ -123,6 +168,12 @@ func (rp *RuleSetProvider) Close() error {
 }
 
 func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleFormat, interval time.Duration, vehicle P.Vehicle, payload []string, bundleFile resource.BundleFile, parse common.ParseRuleFunc) P.RuleProvider {
+	p := newRuleSetProvider(name, behavior, format, interval, vehicle, payload, bundleFile, parse)
+	InitRuleProvider(p, parse)
+	return p
+}
+
+func newRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleFormat, interval time.Duration, vehicle P.Vehicle, payload []string, bundleFile resource.BundleFile, parse common.ParseRuleFunc) P.RuleProvider {
 	rp := &ruleSetProvider{
 		baseProvider: baseProvider{
 			behavior: behavior,
@@ -131,15 +182,20 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
 	}
 
 	onUpdate := func(strategy ruleStrategy) {
-		rp.strategy = strategy
+		if !rp.compressOnly {
+			rp.strategy.Store(&strategy)
+		}
+		rp.fallback.Store(nil)
 		tunnel.RuleUpdateCallback().Emit(rp)
 	}
 
-	rp.strategy = newStrategy(behavior, parse)
 	if len(payload) > 0 { // using as fallback rules
-		rp.strategy = rulesParseInline(payload, rp.strategy)
+		rp.fallback.Store(&payload)
 	}
 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, bundleFile, func(bytes []byte) (ruleStrategy, error) {
+		if rp.compressOnly {
+			return nil, nil
+		}
 		return rulesParse(bytes, newStrategy(behavior, parse), format)
 	}, onUpdate)
 
@@ -177,7 +233,14 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 	if format == P.MrsRule {
 		return rulesMrsParse(buf, strategy)
 	}
+	if err := parseRuleLines(buf, format, strategy.Insert); err != nil {
+		return nil, err
+	}
+	strategy.FinishInsert()
+	return strategy, nil
+}
 
+func parseRuleLines(buf []byte, format P.RuleFormat, insert func(string)) error {
 	schema := &RulePayload{}
 
 	firstLineBuffer := pool.GetBuffer()
@@ -195,7 +258,7 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 		} else {
 			s = len(buf)                                      // stop loop in next step
 			if firstLineLength == 0 && format == P.YamlRule { // no head or only one line body
-				return nil, ErrNoPayload
+				return ErrNoPayload
 			}
 		}
 		var str string
@@ -251,19 +314,16 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 				str = schema.Payload[0]
 			}
 		default:
-			return nil, ErrInvalidFormat
+			return ErrInvalidFormat
 		}
 
 		if str == "" {
 			continue
 		}
 
-		strategy.Insert(str)
+		insert(str)
 	}
-
-	strategy.FinishInsert()
-
-	return strategy, nil
+	return nil
 }
 
 func rulesParseInline(rs []string, strategy ruleStrategy) ruleStrategy {
@@ -311,7 +371,7 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 		providerForApi{
 			Behavior:    i.behavior.String(),
 			Name:        i.Name(),
-			RuleCount:   i.strategy.Count(),
+			RuleCount:   i.Count(),
 			Type:        i.Type().String(),
 			VehicleType: i.VehicleType().String(),
 			UpdatedAt:   i.updateAt,
@@ -320,16 +380,20 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
 }
 
 func NewInlineProvider(name string, behavior P.RuleBehavior, payload []string, parse common.ParseRuleFunc) P.RuleProvider {
+	p := newInlineProvider(name, behavior, payload)
+	InitRuleProvider(p, parse)
+	return p
+}
+
+func newInlineProvider(name string, behavior P.RuleBehavior, payload []string) P.RuleProvider {
 	ip := &inlineProvider{
 		baseProvider: baseProvider{
 			behavior: behavior,
-			strategy: newStrategy(behavior, parse),
 		},
 		payload:  payload,
 		name:     name,
 		updateAt: time.Now(),
 	}
-	ip.strategy = rulesParseInline(payload, ip.strategy)
 
 	wrapper := &InlineProvider{
 		ip,

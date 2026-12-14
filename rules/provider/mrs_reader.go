@@ -64,6 +64,10 @@ func rulesMrsParse(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
 			}
 		}
 
+		// A compressed set can have no members of this behavior.
+		if count == 0 {
+			return strategy, nil
+		}
 		err = _strategy.FromMrs(reader, int(count))
 		return strategy, err
 	} else {

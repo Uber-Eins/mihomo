@@ -304,6 +304,7 @@ dns:
     # fakeip-filter 为 rule-providers 中的名为 fakeip-filter 规则订阅，
     # 且 behavior 必须为 domain/classical，当为 classical 时仅会生效域名类规则
     - rule-set:fakeip-filter
+    # - rule-compressed:all-ad # 支持 rule-set: 的域名、IP 列表也支持 rule-compressed:，多个名称用逗号分隔
     # fakeip-filter 为 geosite 中名为 fakeip-filter 的分类（需要自行保证该分类存在）
     - geosite:fakeip-filter
 
@@ -401,6 +402,7 @@ dns:
     ## global，dns 为 rule-providers 中的名为 global 和 dns 规则订阅，
     ## 且 behavior 必须为 domain/classical，当为 classical 时仅会生效域名类规则
     # "rule-set:global,dns": 8.8.8.8
+    # "rule-compressed:all-ad": 8.8.8.8
 
 proxies: # socks5
   - name: "socks"
@@ -2086,7 +2088,20 @@ rule-providers:
       - '*.*.microsoft.com'
       - 'books.itunes.apple.com'
 
+# 仅用于合并的 rule-provider 只更新文件，不常驻加载匹配器；其他位置也引用时会警告并保留匹配器
+# 无有效缓存时先按原规则逐条匹配，后台合并完成后切换；更新期间继续使用上次结果
+compress-rules:
+  all-ad:
+    path: ./compress/all-ad # 缓存目录，每组规则使用独立目录
+    format: mrs # 目前仅支持 mrs，无法合并的规则保留为 classical 文本
+    payload:
+      - RULE-SET,rule4
+      - GEOSITE,Category-Ads-All
+      - DOMAIN-SUFFIX,a.com
+      - IP-CIDR,10.0.0.0/8
+
 rules:
+  - RULE-COMPRESSED,all-ad,REJECT # 可追加 no-resolve 禁止解析 IP
   - RULE-SET,rule1,REJECT
   - IP-ASN,1,PROXY
   - DOMAIN-REGEX,^abc,DIRECT

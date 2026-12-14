@@ -14,6 +14,7 @@ type RuleSet struct {
 	adapter          string
 	isSrc            bool
 	noResolveIP      bool
+	source           P.RuleProvider
 }
 
 func (rs *RuleSet) RuleType() C.RuleType {
@@ -72,6 +73,9 @@ func (rs *RuleSet) RequiredProtocols() []C.SniffProtocol {
 }
 
 func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
+	if rs.source != nil {
+		return rs.source, true
+	}
 	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
 	return pp, ok
 }

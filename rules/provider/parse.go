@@ -26,6 +26,16 @@ type ruleProviderSchema struct {
 }
 
 func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRuleFunc, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
+	p, err := ParseRuleProviderSource(name, mapping, parse, makeBundleFile)
+	if err != nil {
+		return nil, err
+	}
+	InitRuleProvider(p, parse)
+	return p, nil
+}
+
+// ParseRuleProviderSource defers matcher creation until config has resolved all references.
+func ParseRuleProviderSource(name string, mapping map[string]any, parse common.ParseRuleFunc, makeBundleFile func(pathInBundle string) resource.BundleFile) (P.RuleProvider, error) {
 	schema := &ruleProviderSchema{}
 	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
 	if err := decoder.Decode(mapping, schema); err != nil {
@@ -58,12 +68,12 @@ func ParseRuleProvider(name string, mapping map[string]any, parse common.ParseRu
 		}
 		vehicle = resource.NewHTTPVehicle(schema.URL, path, schema.Proxy, schema.Header, resource.DefaultHttpTimeout, schema.SizeLimit)
 	case "inline":
-		return NewInlineProvider(name, behavior, schema.Payload, parse), nil
+		return newInlineProvider(name, behavior, schema.Payload), nil
 	default:
 		return nil, fmt.Errorf("unsupported vehicle type: %s", schema.Type)
 	}
 
 	interval := time.Duration(uint(schema.Interval)) * time.Second
 
-	return NewRuleSetProvider(name, behavior, format, interval, vehicle, schema.Payload, makeBundleFile(schema.PathInBundle), parse), nil
+	return newRuleSetProvider(name, behavior, format, interval, vehicle, schema.Payload, makeBundleFile(schema.PathInBundle), parse), nil
 }

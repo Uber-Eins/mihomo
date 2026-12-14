@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/metacubex/mihomo/common/singleflight"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -271,9 +272,36 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
 	return matcher, nil
 }
 
+// LoadGeoSiteDomains enumerates a positive list without populating the matcher cache.
+func LoadGeoSiteDomains(code string) ([]*router.Domain, error) {
+	parts := strings.Split(strings.ToLower(code), "@")
+	loader, err := GetGeoDataLoader(geoLoaderName)
+	if err != nil {
+		return nil, err
+	}
+	domains, err := loader.LoadGeoSite(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return nil, err
+	}
+	attrs := parseAttrs(parts[1:])
+	if attrs.IsEmpty() {
+		return domains, nil
+	}
+	filtered := domains[:0]
+	for _, d := range domains {
+		if attrs.Match(d) {
+			filtered = append(filtered, d)
+		}
+	}
+	return filtered, nil
+}
+
+var GeoSiteUpdated = utils.NewCallback[struct{}]()
+
 func ClearGeoSiteCache() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
+	GeoSiteUpdated.Emit(struct{}{})
 }
 
 func ClearGeoIPCache() {

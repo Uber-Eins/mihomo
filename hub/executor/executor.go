@@ -45,6 +45,7 @@ import (
 )
 
 var mux sync.Mutex
+var stopCompression []func()
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -98,6 +99,10 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	}
 
 	closeSmart()
+	for _, stop := range stopCompression {
+		stop()
+	}
+	stopCompression = nil
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
@@ -120,6 +125,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	loadProvider(cfg.Providers)
 	updateProfile(cfg)
 	loadProvider(cfg.RuleProviders)
+	for _, set := range cfg.CompressRules {
+		stopCompression = append(stopCompression, set.Start(cfg.RuleProviders, tunnel.Tunnel.RuleUpdateCallback(), tunnel.RefreshProtocolDetection))
+	}
 	revalidateDNSCache(currentDNS)
 	tunnel.RefreshProtocolDetection()
 	runtime.GC()
