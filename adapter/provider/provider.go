@@ -4,14 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/convert"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/yaml"
@@ -345,10 +343,6 @@ func (cp *CompatibleProvider) Close() error {
 
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, options ...adapter.ProxyOption) (resource.Parser[[]C.Proxy], error) {
 	options = append([]adapter.ProxyOption{adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName)}, options...)
-	var fallbackOptions []adapter.ProxyOption
-	if override.AllowFallback {
-		fallbackOptions = append(options[:len(options):len(options)], adapter.WithXrayExecutable(""))
-	}
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -406,13 +400,12 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 		for _, filterReg := range filterRegs {
 		LOOP1:
 			for idx, mapping := range schema.Proxies {
-				nameKey, typeKey := "name", "type"
-				native := adapter.IsNativeXray(mapping)
-				if native {
-					nameKey, typeKey = adapter.NativeXrayKey(mapping, "tag"), adapter.NativeXrayKey(mapping, "protocol")
+				if adapter.IsNativeXray(mapping) {
+					log.Warnln("[Provider](%s) skipping Xray outbound %d: Xray outbounds belong in sideload.proxies.xray", pdName, idx)
+					continue
 				}
 				if len(excludeTypeArray) > 0 {
-					pType, ok := mapping[typeKey].(string)
+					pType, ok := mapping["type"].(string)
 					if !ok {
 						continue
 					}
@@ -422,7 +415,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 						}
 					}
 				}
-				name, ok := mapping[nameKey].(string)
+				name, ok := mapping["name"].(string)
 				if !ok {
 					continue
 				}
@@ -442,39 +435,17 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					continue
 				}
 
-				target := mapping
-				if native {
-					target = map[string]any{"name": name}
-				}
 				if len(dialerProxy) > 0 {
-					target["dialer-proxy"] = dialerProxy
+					mapping["dialer-proxy"] = dialerProxy
 				}
 
-				if err := override.Apply(target); err != nil {
+				if err := override.Apply(mapping); err != nil {
 					if name != "" {
 						return nil, fmt.Errorf("proxy %q override error: %w", name, err)
 					}
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
-				if native {
-					mapping = maps.Clone(mapping)
-					mapping[nameKey] = target["name"]
-					for _, key := range outbound.NativeXrayDialKeys {
-						if value, ok := target[key]; ok {
-							mapping[key] = value
-						}
-					}
-				}
-
 				proxy, err := adapter.ParseProxy(mapping, options...)
-				if fallbackOptions != nil && mapping["type"] == "vless" && errors.Is(err, adapter.ErrXraySideload) {
-					log.Warnln("[Provider](%s) falling back to mihomo VLESS for proxy %q: %v", pdName, name, err)
-					proxy, err = adapter.ParseProxy(mapping, fallbackOptions...)
-					if err != nil {
-						log.Warnln("[Provider](%s) skipping proxy %q after fallback failed: %v", pdName, name, err)
-						continue
-					}
-				}
 				if err != nil {
 					if errors.Is(err, adapter.ErrXraySideload) {
 						log.Warnln("[Provider](%s) skipping proxy %q: %v", pdName, name, err)

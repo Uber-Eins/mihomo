@@ -8,9 +8,6 @@ import (
 )
 
 type overrideSchema struct {
-	// Provider policy only; never copy it into a proxy mapping.
-	AllowFallback bool `provider:"allow-fallback,omitempty"`
-
 	TFO            *bool   `provider:"tfo,omitempty"`
 	MPTcp          *bool   `provider:"mptcp,omitempty"`
 	UDP            *bool   `provider:"udp,omitempty"`

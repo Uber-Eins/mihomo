@@ -32,7 +32,7 @@ func TestNativeXrayOutbound(t *testing.T) {
 			"sockopt": sock, "xhttpSettings": map[string]any{"downloadSettings": download},
 		},
 	}
-	if _, err := NewNativeXrayOutbound("", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "experimental.sideload-xray-core") {
+	if _, err := NewNativeXrayOutbound("", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), "sideload.path.xray") {
 		t.Fatalf("missing sideload error: %v", err)
 	}
 	p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)

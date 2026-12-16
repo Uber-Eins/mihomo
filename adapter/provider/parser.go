@@ -27,18 +27,19 @@ type healthCheckSchema struct {
 }
 
 type proxyProviderSchema struct {
-	Type          string           `provider:"type"`
-	Path          string           `provider:"path,omitempty"`
-	URL           string           `provider:"url,omitempty"`
-	Proxy         string           `provider:"proxy,omitempty"`
-	Interval      int              `provider:"interval,omitempty"`
-	Filter        string           `provider:"filter,omitempty"`
-	ExcludeFilter string           `provider:"exclude-filter,omitempty"`
-	ExcludeType   string           `provider:"exclude-type,omitempty"`
-	DialerProxy   string           `provider:"dialer-proxy,omitempty"`
-	SizeLimit     int64            `provider:"size-limit,omitempty"`
-	Payload       []map[string]any `provider:"payload,omitempty"`
-	AgeSecretKey  string           `provider:"age-secret-key,omitempty"`
+	Type          string              `provider:"type"`
+	Path          string              `provider:"path,omitempty"`
+	URL           string              `provider:"url,omitempty"`
+	Proxy         string              `provider:"proxy,omitempty"`
+	Interval      int                 `provider:"interval,omitempty"`
+	Filter        string              `provider:"filter,omitempty"`
+	ExcludeFilter string              `provider:"exclude-filter,omitempty"`
+	ExcludeType   string              `provider:"exclude-type,omitempty"`
+	DialerProxy   string              `provider:"dialer-proxy,omitempty"`
+	SizeLimit     int64               `provider:"size-limit,omitempty"`
+	Payload       []map[string]any    `provider:"payload,omitempty"`
+	AgeSecretKey  string              `provider:"age-secret-key,omitempty"`
+	Implement     map[string][]string `provider:"implement,omitempty"`
 
 	HealthCheck healthCheckSchema   `provider:"health-check,omitempty"`
 	Override    overrideSchema      `provider:"override,omitempty"`
@@ -70,6 +71,11 @@ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, op
 		hcInterval = uint(schema.HealthCheck.Interval)
 	}
 	hc := NewHealthCheck([]C.Proxy{}, schema.HealthCheck.URL, uint(schema.HealthCheck.TestTimeout), hcInterval, schema.HealthCheck.Lazy, expectedStatus)
+
+	if err := adapter.CheckImplementations(schema.Implement, adapter.XrayExecutable(options...)); err != nil {
+		return nil, fmt.Errorf("implement: %w", err)
+	}
+	options = append(options[:len(options):len(options)], adapter.WithImplementations(schema.Implement))
 
 	parser, err := NewProxiesParser(name, tunnel, schema.Filter, schema.ExcludeFilter, schema.ExcludeType, schema.DialerProxy, schema.Override, schema.AgeSecretKey, options...)
 	if err != nil {

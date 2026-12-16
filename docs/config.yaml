@@ -118,22 +118,35 @@ experimental:
   # This equivalent to the environment variable QUIC_GO_DISABLE_GSO=1.
   #quic-go-disable-gso: true
 
-  # 由外部 Xray-core 处理所有 vless 节点（proxies 与 proxy-provider），需要另外安装 xray（不内嵌）
-  # 所有节点共用一个 xray 进程，首次使用时由 mihomo 启动，节点增删通过 xray api 实时生效
-  # proxies 与 proxy-provider 可直接使用 Xray 出站配置（仅支持 protocol: vless，不写 type），tag 为节点名
-  # proxies:
-  #   - tag: proxy
-  #     protocol: vless
-  #     settings: {address: vpn.example.com, port: 443, id: "9554c7d0-816c-4b26-bb4a-71624da93c92", encryption: none}
-  #     streamSettings: {network: raw, sockopt: {dialerProxy: node-a}}
-  # dialerProxy 指向 mihomo 节点，XHTTP 下载与上传共用同一拨号代理
-  # sockopt 的 mark/interface/tcpFastOpen/tcpMptcp/domainStrategy 分别映射到 mihomo 的 routing-mark/interface-name/tfo/mptcp/ip-version
-  # targetStrategy 固定为 AsIs；proxy-provider 禁用 masterKeyLog
-  # 可用 mux（如 xudpConcurrency）聚合 UDP；不写 mux 时 VLESS 仍使用 XUDP（非 Vision 的 53/443 端口除外）
-  # 兼容原有 type: vless 写法，mihomo 会将其转换为 Xray 出站配置
-  # 无法原样转换的选项（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等）会导致 proxies 报错，proxy-provider 默认跳过该节点
-  # 节点按 tag 或 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖
-  #sideload-xray-core: /usr/bin/xray # 或 xray（从 PATH 查找）
+  # 启用 sideload（见下方 sideload 配置），关闭时整个 sideload 配置被忽略
+  #sideload: true
+
+# 由外部程序处理部分节点，需要另外安装（不内嵌），需开启 experimental.sideload
+#sideload:
+#  path:
+#    xray: /usr/bin/xray # 或 xray（从 PATH 查找）；不写则不启用 Xray
+#    tor: /usr/bin/tor # tor 节点未写 executable-path 时使用
+#  # 各协议依次尝试的实现，未列出的协议只使用 mihomo 自带实现；目前只有 vless 可以使用 xray
+#  # 仅在配置无法转换时才改用下一个实现，Xray 进程启动失败或连接失败均不会回退
+#  # 两种实现的兼容性和安全行为可能不同
+#  protocol:
+#    vless: [xray] # 或 [xray, mihomo]；不写时为 [mihomo]
+#  # 直接使用 Xray 出站配置（仅支持 protocol: vless），tag 为节点名，可与 proxies 中的节点一样被引用
+#  # 可以额外写 mihomo 的 udp/interface-name/routing-mark/tfo/mptcp/ip-version/dialer-proxy
+#  proxies:
+#    xray:
+#      - tag: proxy
+#        protocol: vless
+#        settings: {address: vpn.example.com, port: 443, id: "9554c7d0-816c-4b26-bb4a-71624da93c92", encryption: none}
+#        streamSettings: {network: raw, sockopt: {dialerProxy: node-a}}
+# 所有节点共用一个 xray 进程，首次使用时由 mihomo 启动，节点增删通过 xray api 实时生效
+# dialerProxy 指向 mihomo 节点，XHTTP 下载与上传共用同一拨号代理
+# sockopt 的 mark/interface/tcpFastOpen/tcpMptcp/domainStrategy 分别映射到 mihomo 的 routing-mark/interface-name/tfo/mptcp/ip-version
+# targetStrategy 固定为 AsIs
+# 可用 mux（如 xudpConcurrency）聚合 UDP；不写 mux 时 VLESS 仍使用 XUDP（非 Vision 的 53/443 端口除外）
+# 由 xray 处理的 type: vless 节点会先转换为 Xray 出站配置
+# 无法转换的选项（如 h2、http、quic 传输，sing-mux，非 REALITY 的 skip-cert-verify，ech-opts 等）在没有可回退的实现时会导致 proxies 报错，proxy-provider 跳过该节点
+# 节点按 tag 或 name 区分，不同 proxy-provider 中的同名 vless 节点会互相覆盖
 
 # 类似于 /etc/hosts, 仅支持配置单个 IP
 hosts:
@@ -1489,7 +1502,7 @@ proxies: # socks5
   - name: "tor"
     type: tor
     udp: false
-    # executable-path: /usr/bin/tor # 默认从 PATH 查找 tor
+    # executable-path: /usr/bin/tor # 默认使用 sideload.path.tor，否则从 PATH 查找 tor
     # data-directory: ./tor/example # 默认 tor/<hash>，保存 guard 与目录缓存；目录内的 torrc 文件也会被读取
     # torrc: # 启动后通过 SETCONF 设置；列表会展开为多行（如 Bridge），布尔值写作 1/0
     #   ExitNodes: "{jp}"
@@ -1956,6 +1969,9 @@ proxy-providers:
       # - 'token 1231231'
       # X-Age-Public-Key:
       # - 'age1xh86kh9v23vattr58yedspm3f57sxvnswu9krr6ns438amekx5gsd09uma'
+    # implement: # 覆盖 sideload.protocol 中对应协议的实现顺序，格式相同
+    #   vless: [xray, mihomo]
+    # 订阅中的 Xray 出站配置（protocol: ...）会被跳过，请写在 sideload.proxies.xray
     health-check:
       enable: true
       interval: 600
@@ -1963,8 +1979,6 @@ proxy-providers:
       url: https://cp.cloudflare.com/generate_204
       # expected-status: 204 # 当健康检查返回状态码与期望值不符时，认为节点不可用
     override: # 覆写节点加载时的一些配置项
-      # allow-fallback: false # 仅显式启用时，本订阅中 type: vless 节点在 Xray 配置解析失败后可改用 mihomo 内置 VLESS
-      # 两种实现的兼容性和安全行为可能不同。原生 Xray 出站、进程启动失败或连接失败均不会触发回退。
       skip-cert-verify: true
       name-cert-verify: example.com # 仅修改证书 DNSName 校验目标，不修改 SNI
       udp: true

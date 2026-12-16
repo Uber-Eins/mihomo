@@ -222,7 +222,7 @@ func bridgeXrayStream(stream map[string]any, proxy, bridge string) error {
 
 func NewNativeXrayOutbound(executable string, basic BasicOption, mapping map[string]any) (ProxyAdapter, error) {
 	if executable == "" {
-		return nil, fmt.Errorf("native Xray outbound requires experimental.sideload-xray-core")
+		return nil, fmt.Errorf("sideload.proxies.xray requires sideload.path.xray")
 	}
 	outbound := copyXrayValue(mapping).(map[string]any)
 	if err := walkXray(outbound, "outbound", func(obj map[string]any, path string) error {

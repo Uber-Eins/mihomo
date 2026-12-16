@@ -5,7 +5,7 @@ package outbound
 import "errors"
 
 func NewNativeXrayOutbound(string, BasicOption, map[string]any) (ProxyAdapter, error) {
-	return nil, errors.New("native Xray outbound requires experimental.sideload-xray-core (disabled by the no_xray build tag)")
+	return nil, errors.New("sideload.proxies.xray is disabled by the no_xray build tag")
 }
 
 func NewXrayVless(string, BasicOption, map[string]any) (ProxyAdapter, error) {

@@ -130,7 +130,23 @@ type Experimental struct {
 	QUICGoDisableGSO bool
 	QUICGoDisableECN bool
 	IP4PEnable       bool
-	SideloadXrayCore string
+}
+
+// Sideload config; zero unless experimental.sideload is enabled.
+type Sideload struct {
+	XrayPath        string
+	TorPath         string
+	Implementations adapter.Implementations
+	XrayProxies     []map[string]any
+}
+
+// ProxyOptions passes the sideload settings to proxy parsers.
+func (s *Sideload) ProxyOptions() []adapter.ProxyOption {
+	return []adapter.ProxyOption{
+		adapter.WithXrayExecutable(s.XrayPath),
+		adapter.WithTorExecutable(s.TorPath),
+		adapter.WithImplementations(s.Implementations),
+	}
 }
 
 // IPTables config
@@ -210,6 +226,7 @@ type Config struct {
 	General       *General
 	Controller    *Controller
 	Experimental  *Experimental
+	Sideload      *Sideload
 	IPTables      *IPTables
 	NTP           *NTP
 	DNS           *DNS
@@ -376,7 +393,22 @@ type RawExperimental struct {
 	QUICGoDisableGSO bool     `yaml:"quic-go-disable-gso" json:"quic-go-disable-gso"`
 	QUICGoDisableECN bool     `yaml:"quic-go-disable-ecn" json:"quic-go-disable-ecn"`
 	IP4PEnable       bool     `yaml:"dialer-ip4p-convert" json:"dialer-ip4p-convert"`
-	SideloadXrayCore string   `yaml:"sideload-xray-core" json:"sideload-xray-core"`
+	Sideload         bool     `yaml:"sideload" json:"sideload"`
+}
+
+type RawSideload struct {
+	Path     RawSideloadPath     `yaml:"path" json:"path"`
+	Protocol map[string][]string `yaml:"protocol" json:"protocol"`
+	Proxies  RawSideloadProxies  `yaml:"proxies" json:"proxies"`
+}
+
+type RawSideloadPath struct {
+	Xray string `yaml:"xray" json:"xray"`
+	Tor  string `yaml:"tor" json:"tor"`
+}
+
+type RawSideloadProxies struct {
+	Xray []map[string]any `yaml:"xray" json:"xray"`
 }
 
 type RawProfile struct {
@@ -489,6 +521,7 @@ type RawConfig struct {
 	TuicServer    RawTuicServer                `yaml:"tuic-server" json:"tuic-server"`
 	IPTables      RawIPTables                  `yaml:"iptables" json:"iptables"`
 	Experimental  RawExperimental              `yaml:"experimental" json:"experimental"`
+	Sideload      RawSideload                  `yaml:"sideload" json:"sideload"`
 	Profile       RawProfile                   `yaml:"profile" json:"profile"`
 	GeoXUrl       RawGeoXUrl                   `yaml:"geox-url" json:"geox-url"`
 	Sniffer       RawSniffer                   `yaml:"sniffer" json:"sniffer"`
@@ -683,6 +716,12 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.Experimental = experimental
 
+	sideload, err := parseSideload(rawCfg)
+	if err != nil {
+		return nil, err
+	}
+	config.Sideload = sideload
+
 	iptables, err := parseIPTables(rawCfg)
 	if err != nil {
 		return nil, err
@@ -707,7 +746,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.TLS = tlsCfg
 
-	proxies, providers, err := parseProxies(rawCfg)
+	proxies, providers, err := parseProxies(rawCfg, sideload)
 	if err != nil {
 		return nil, err
 	}
@@ -891,7 +930,25 @@ func parseExperimental(cfg *RawConfig) (*Experimental, error) {
 		QUICGoDisableGSO: cfg.Experimental.QUICGoDisableGSO,
 		QUICGoDisableECN: cfg.Experimental.QUICGoDisableECN,
 		IP4PEnable:       cfg.Experimental.IP4PEnable,
-		SideloadXrayCore: cfg.Experimental.SideloadXrayCore,
+	}, nil
+}
+
+func parseSideload(cfg *RawConfig) (*Sideload, error) {
+	raw := cfg.Sideload
+	if !cfg.Experimental.Sideload {
+		if raw.Path != (RawSideloadPath{}) || len(raw.Protocol) > 0 || len(raw.Proxies.Xray) > 0 {
+			log.Warnln("sideload is ignored because experimental.sideload is not enabled")
+		}
+		return &Sideload{}, nil
+	}
+	if err := adapter.CheckImplementations(raw.Protocol, raw.Path.Xray); err != nil {
+		return nil, fmt.Errorf("sideload.protocol: %w", err)
+	}
+	return &Sideload{
+		XrayPath:        raw.Path.Xray,
+		TorPath:         raw.Path.Tor,
+		Implementations: raw.Protocol,
+		XrayProxies:     raw.Proxies.Xray,
 	}, nil
 }
 
@@ -935,13 +992,13 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 	}, nil
 }
 
-func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
+func parseProxies(cfg *RawConfig, sideload *Sideload) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
 	proxiesConfig := cfg.Proxy
 	groupsConfig := cfg.ProxyGroup
 	providersConfig := cfg.ProxyProvider
-	xrayOption := adapter.WithXrayExecutable(cfg.Experimental.SideloadXrayCore)
+	sideloadOptions := sideload.ProxyOptions()
 
 	var (
 		proxyList  []string
@@ -959,7 +1016,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel), xrayOption)
+		proxy, err := adapter.ParseProxy(mapping, append(sideloadOptions, adapter.WithTunnelForAPI(T.Tunnel))...)
 		if err != nil {
 			name, _ := mapping["name"].(string)
 			if adapter.IsNativeXray(mapping) {
@@ -969,6 +1026,23 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 				return nil, nil, fmt.Errorf("proxy %q: %w", name, err)
 			}
 			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
+		}
+
+		if _, exist := proxies[proxy.Name()]; exist {
+			return nil, nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
+		}
+		proxies[proxy.Name()] = proxy
+		proxyList = append(proxyList, proxy.Name())
+		AllProxies = append(AllProxies, proxy.Name())
+	}
+
+	for idx, mapping := range sideload.XrayProxies {
+		proxy, err := adapter.ParseXrayOutbound(mapping, append(sideloadOptions, adapter.WithTunnelForAPI(T.Tunnel))...)
+		if err != nil {
+			if name, _ := mapping[adapter.NativeXrayKey(mapping, "tag")].(string); name != "" {
+				return nil, nil, fmt.Errorf("sideload.proxies.xray %q: %w", name, err)
+			}
+			return nil, nil, fmt.Errorf("sideload.proxies.xray %d: %w", idx, err)
 		}
 
 		if _, exist := proxies[proxy.Name()]; exist {
@@ -1003,7 +1077,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel, xrayOption)
+		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel, sideloadOptions...)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}

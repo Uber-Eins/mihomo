@@ -3,14 +3,59 @@ package adapter
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 var ErrXraySideload = errors.New("invalid Xray outbound")
+
+const (
+	ImplementXray   = "xray"
+	ImplementMihomo = "mihomo"
+)
+
+// xrayProtocols are the proxy types the Xray sideload can take over.
+var xrayProtocols = map[string]func(string, outbound.BasicOption, map[string]any) (outbound.ProxyAdapter, error){
+	"vless": outbound.NewXrayVless,
+}
+
+// Implementations lists, per proxy type, the implementations to try in order.
+// Types without an entry use mihomo only.
+type Implementations map[string][]string
+
+// CheckImplementations validates an implementation table; xrayExecutable is
+// the configured sideload.path.xray (empty when Xray is not enabled).
+func CheckImplementations(table map[string][]string, xrayExecutable string) error {
+	for protocol, order := range table {
+		if len(order) == 0 {
+			return fmt.Errorf("%s: implementation list is empty", protocol)
+		}
+		for i, impl := range order {
+			switch impl {
+			case ImplementMihomo:
+			case ImplementXray:
+				if xrayProtocols[protocol] == nil {
+					return fmt.Errorf("%s: Xray sideload does not support this protocol yet", protocol)
+				}
+				if xrayExecutable == "" {
+					return fmt.Errorf("%s: xray requires sideload.path.xray", protocol)
+				}
+			default:
+				return fmt.Errorf("%s: unknown implementation %q", protocol, impl)
+			}
+			if slices.Contains(order[:i], impl) {
+				return fmt.Errorf("%s: duplicate implementation %q", protocol, impl)
+			}
+		}
+	}
+	return nil
+}
 
 func IsNativeXray(mapping map[string]any) bool {
 	_, typed := mapping["type"]
@@ -27,10 +72,11 @@ func NativeXrayKey(mapping map[string]any, name string) string {
 }
 
 func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
-	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+	if IsNativeXray(mapping) {
+		return nil, errors.New("Xray outbounds belong in sideload.proxies.xray")
+	}
 	proxyType, existType := mapping["type"].(string)
-	native := IsNativeXray(mapping)
-	if !existType && !native {
+	if !existType {
 		return nil, fmt.Errorf("missing type")
 	}
 
@@ -41,21 +87,68 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		ProviderName: opt.ProviderName,
 	}
 
+	order := opt.Implementations[proxyType]
+	if len(order) == 0 {
+		return parseMihomoProxy(proxyType, mapping, basicOption, opt)
+	}
+	// Fall back only on parse errors: a failed connection never switches
+	// implementations, so a blocked Xray node cannot be downgraded.
+	var errs error
+	for i, impl := range order {
+		var (
+			proxy C.Proxy
+			err   error
+		)
+		if impl == ImplementXray {
+			var xray outbound.ProxyAdapter
+			if xray, err = xrayProtocols[proxyType](opt.XrayExecutable, basicOption, mapping); err == nil {
+				proxy = NewProxy(outbound.NewAutoCloseProxyAdapter(xray))
+			} else {
+				err = fmt.Errorf("%w: %w", ErrXraySideload, err)
+			}
+		} else {
+			proxy, err = parseMihomoProxy(proxyType, mapping, basicOption, opt)
+			if err != nil && len(order) > 1 {
+				err = fmt.Errorf("mihomo: %w", err)
+			}
+		}
+		if err == nil {
+			return proxy, nil
+		}
+		if errs == nil {
+			errs = err
+		} else {
+			errs = fmt.Errorf("%w; %w", errs, err)
+		}
+		if i+1 < len(order) {
+			name, _ := mapping["name"].(string)
+			log.Warnln("[Proxy] %q: falling back from %s to %s: %v", name, impl, order[i+1], err)
+		}
+	}
+	return nil, errs
+}
+
+// ParseXrayOutbound parses an entry of sideload.proxies.xray.
+func ParseXrayOutbound(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
+	opt := applyProxyOptions(options...)
+	basicOption := outbound.BasicOption{
+		DialerForAPI: opt.DialerForAPI,
+		TunnelForAPI: opt.TunnelForAPI,
+		ProviderName: opt.ProviderName,
+	}
+	proxy, err := outbound.NewNativeXrayOutbound(opt.XrayExecutable, basicOption, mapping)
+	if err != nil {
+		return nil, err
+	}
+	return NewProxy(outbound.NewAutoCloseProxyAdapter(proxy)), nil
+}
+
+func parseMihomoProxy(proxyType string, mapping map[string]any, basicOption outbound.BasicOption, opt proxyOption) (C.Proxy, error) {
+	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	var (
 		proxy outbound.ProxyAdapter
 		err   error
 	)
-	if native || proxyType == "vless" && opt.XrayExecutable != "" {
-		if native {
-			proxy, err = outbound.NewNativeXrayOutbound(opt.XrayExecutable, basicOption, mapping)
-		} else {
-			proxy, err = outbound.NewXrayVless(opt.XrayExecutable, basicOption, mapping)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrXraySideload, err)
-		}
-		return NewProxy(outbound.NewAutoCloseProxyAdapter(proxy)), nil
-	}
 	switch proxyType {
 	case "ss":
 		ssOption := &outbound.ShadowSocksOption{BasicOption: basicOption}
@@ -263,6 +356,9 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		if err != nil {
 			break
 		}
+		if torOption.ExecutablePath == "" {
+			torOption.ExecutablePath = opt.TorExecutable
+		}
 		proxy, err = outbound.NewTor(*torOption)
 	default:
 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
@@ -293,10 +389,12 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 }
 
 type proxyOption struct {
-	DialerForAPI   C.Dialer
-	TunnelForAPI   C.Tunnel
-	ProviderName   string
-	XrayExecutable string
+	DialerForAPI    C.Dialer
+	TunnelForAPI    C.Tunnel
+	ProviderName    string
+	XrayExecutable  string
+	TorExecutable   string
+	Implementations Implementations
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -331,4 +429,31 @@ func WithXrayExecutable(executable string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.XrayExecutable = executable
 	}
+}
+
+func WithTorExecutable(executable string) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.TorExecutable = executable
+	}
+}
+
+// WithImplementations overrides the implementation order per proxy type;
+// types missing from table keep any order set by earlier options.
+func WithImplementations(table map[string][]string) ProxyOption {
+	return func(opt *proxyOption) {
+		if len(table) == 0 {
+			return
+		}
+		merged := maps.Clone(opt.Implementations)
+		if merged == nil {
+			merged = Implementations{}
+		}
+		maps.Copy(merged, table)
+		opt.Implementations = merged
+	}
+}
+
+// XrayExecutable reports the sideload.path.xray carried by options.
+func XrayExecutable(options ...ProxyOption) string {
+	return applyProxyOptions(options...).XrayExecutable
 }

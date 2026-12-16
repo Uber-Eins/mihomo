@@ -101,6 +101,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	closeSmart()
 	closeCompression()
 	updateExperimental(cfg.Experimental)
+	outbound.ConfigureXraySideload(cfg.Sideload.XrayPath)
 	updateUsers(cfg.Users)
 	updateProxies(cfg.Proxies, cfg.Providers)
 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
@@ -237,7 +238,6 @@ func updateExperimental(c *config.Experimental) {
 		_ = os.Setenv("QUIC_GO_DISABLE_ECN", strconv.FormatBool(true))
 	}
 	resolver.SetIP4PEnable(c.IP4PEnable)
-	outbound.ConfigureXraySideload(c.SideloadXrayCore)
 }
 
 func updateNTP(c *config.NTP) {
