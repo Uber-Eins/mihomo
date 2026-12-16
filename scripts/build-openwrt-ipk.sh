@@ -35,7 +35,7 @@ else
 	(
 		cd "$PROJECT_DIR"
 		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 \
-			go build -tags with_gvisor -trimpath -ldflags "$LDFLAGS" -o "$BINARY" .
+			go build -tags "with_gvisor,no_tailscale,no_zerotier,no_easytier" -trimpath -ldflags "$LDFLAGS" -o "$BINARY" .
 	)
 	chmod 0755 "$BINARY"
 fi
