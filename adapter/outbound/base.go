@@ -190,8 +190,6 @@ func (b *Base) Close() error {
 	return nil
 }
 
-var NativeXrayDialKeys = []string{"dialer-proxy", "interface-name", "routing-mark", "tfo", "mptcp", "ip-version", "udp"}
-
 type BasicOption struct {
 	TFO         bool        `proxy:"tfo,omitempty"`
 	MPTCP       bool        `proxy:"mptcp,omitempty"`

@@ -11,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 )
 
 var (
@@ -72,7 +73,12 @@ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel, op
 	}
 	hc := NewHealthCheck([]C.Proxy{}, schema.HealthCheck.URL, uint(schema.HealthCheck.TestTimeout), hcInterval, schema.HealthCheck.Lazy, expectedStatus)
 
-	if err := adapter.CheckImplementations(schema.Implement, adapter.XrayExecutable(options...)); err != nil {
+	if enabled, xray := adapter.SideloadSettings(options...); !enabled {
+		if len(schema.Implement) > 0 {
+			log.Warnln("[Provider](%s) implement is ignored because experimental.sideload is not enabled", name)
+			schema.Implement = nil
+		}
+	} else if err := adapter.CheckImplementations(schema.Implement, xray); err != nil {
 		return nil, fmt.Errorf("implement: %w", err)
 	}
 	options = append(options[:len(options):len(options)], adapter.WithImplementations(schema.Implement))

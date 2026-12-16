@@ -74,7 +74,13 @@ func xrayExecutable(executable string) string {
 	return executable
 }
 
+// nativeXrayDialKeys are the mihomo options a native Xray outbound may set at the top level.
+var nativeXrayDialKeys = []string{"dialer-proxy", "interface-name", "routing-mark", "tfo", "mptcp", "ip-version", "udp"}
+
 func NewXrayVless(executable string, basic BasicOption, mapping map[string]any) (ProxyAdapter, error) {
+	if executable == "" {
+		return nil, fmt.Errorf("Xray VLESS requires sideload.path.xray")
+	}
 	option, outbound, err := translateXrayVless(mapping, basic)
 	if err != nil {
 		return nil, err
@@ -271,8 +277,8 @@ func NewNativeXrayOutbound(executable string, basic BasicOption, mapping map[str
 	default:
 		return nil, fmt.Errorf("unsupported sockopt.domainStrategy %q", strategy)
 	}
-	// Top-level mihomo and provider options override the shared bridge's sockopt defaults.
-	for _, key := range NativeXrayDialKeys {
+	// Top-level mihomo options override the shared bridge's sockopt defaults.
+	for _, key := range nativeXrayDialKeys {
 		if value, ok := outbound[key]; ok {
 			dial[key] = value
 			delete(outbound, key)

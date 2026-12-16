@@ -10,6 +10,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/constant/features"
 	"github.com/metacubex/mihomo/log"
 )
 
@@ -25,6 +26,14 @@ var xrayProtocols = map[string]func(string, outbound.BasicOption, map[string]any
 	"vless": outbound.NewXrayVless,
 }
 
+// mihomoProxyTypes mirrors the cases of parseMihomoProxy.
+var mihomoProxyTypes = []string{
+	"ss", "ssr", "socks5", "http", "vmess", "vless", "snell", "trojan", "hysteria", "hysteria2",
+	"wireguard", "tuic", "shadowquic", "gost-relay", "direct", "dns", "reject", "rematch", "ssh",
+	"mieru", "anytls", "sudoku", "masque", "trusttunnel", "openvpn", "tailscale", "zerotier",
+	"easytier", "tor",
+}
+
 // Implementations lists, per proxy type, the implementations to try in order.
 // Types without an entry use mihomo only.
 type Implementations map[string][]string
@@ -33,6 +42,9 @@ type Implementations map[string][]string
 // the configured sideload.path.xray (empty when Xray is not enabled).
 func CheckImplementations(table map[string][]string, xrayExecutable string) error {
 	for protocol, order := range table {
+		if !slices.Contains(mihomoProxyTypes, protocol) {
+			return fmt.Errorf("unknown proxy type %q", protocol)
+		}
 		if len(order) == 0 {
 			return fmt.Errorf("%s: implementation list is empty", protocol)
 		}
@@ -40,6 +52,9 @@ func CheckImplementations(table map[string][]string, xrayExecutable string) erro
 			switch impl {
 			case ImplementMihomo:
 			case ImplementXray:
+				if features.NoXray {
+					return fmt.Errorf("%s: xray is disabled by the no_xray build tag", protocol)
+				}
 				if xrayProtocols[protocol] == nil {
 					return fmt.Errorf("%s: Xray sideload does not support this protocol yet", protocol)
 				}
@@ -392,6 +407,7 @@ type proxyOption struct {
 	DialerForAPI    C.Dialer
 	TunnelForAPI    C.Tunnel
 	ProviderName    string
+	Sideload        bool
 	XrayExecutable  string
 	TorExecutable   string
 	Implementations Implementations
@@ -425,6 +441,13 @@ func WithProviderName(name string) ProxyOption {
 	}
 }
 
+// WithSideload reports whether experimental.sideload is enabled.
+func WithSideload(enabled bool) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.Sideload = enabled
+	}
+}
+
 func WithXrayExecutable(executable string) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.XrayExecutable = executable
@@ -453,7 +476,9 @@ func WithImplementations(table map[string][]string) ProxyOption {
 	}
 }
 
-// XrayExecutable reports the sideload.path.xray carried by options.
-func XrayExecutable(options ...ProxyOption) string {
-	return applyProxyOptions(options...).XrayExecutable
+// SideloadSettings reports whether sideload is enabled and the
+// sideload.path.xray carried by options.
+func SideloadSettings(options ...ProxyOption) (enabled bool, xrayExecutable string) {
+	opt := applyProxyOptions(options...)
+	return opt.Sideload, opt.XrayExecutable
 }

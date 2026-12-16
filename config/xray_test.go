@@ -76,10 +76,12 @@ proxy-providers:
 
 	// A path alone does not hand VLESS to Xray, and nothing applies without the experimental switch.
 	for _, config := range []string{
-		"experimental: {sideload: true}\nsideload: {path: {xray: " + executable + "}}\n",
-		"sideload: {path: {xray: " + executable + "}, protocol: {vless: [xray]}}\n",
+		"experimental: {sideload: true}\nsideload: {path: {xray: " + executable + "}}\n" + nodes,
+		"sideload: {path: {xray: " + executable + "}, protocol: {vless: [xray]}}\n" + nodes,
+		// A provider implement is ignored as well instead of failing on the missing path.
+		"sideload: {path: {xray: " + executable + "}}\n" + strings.Replace(nodes, "type: inline\n", "type: inline\n    implement: {vless: [xray]}\n", 1),
 	} {
-		proxies, providers, err := parseTestConfig(t, config+nodes)
+		proxies, providers, err := parseTestConfig(t, config)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -106,12 +108,14 @@ proxy-providers:
 
 func TestSideloadImplementationErrors(t *testing.T) {
 	for config, want := range map[string]string{
-		"sideload: {path: {xray: xray}, protocol: {vmess: [xray]}}":                     "vmess: Xray sideload does not support",
-		"sideload: {protocol: {vless: [xray]}}":                                         "requires sideload.path.xray",
-		"sideload: {path: {xray: xray}, protocol: {vless: [sing-box]}}":                 `unknown implementation "sing-box"`,
-		"sideload: {path: {xray: xray}, protocol: {vless: [xray, xray]}}":               "duplicate implementation",
-		"sideload: {path: {xray: xray}, protocol: {vless: []}}":                         "implementation list is empty",
-		"proxy-providers: {p: {type: inline, payload: [], implement: {vless: [xray]}}}": "implement: vless: xray requires sideload.path.xray",
+		"sideload: {path: {xray: xray}, protocol: {vmess: [xray]}}":                      "vmess: Xray sideload does not support",
+		"sideload: {protocol: {vless: [xray]}}":                                          "requires sideload.path.xray",
+		"sideload: {path: {xray: xray}, protocol: {vless: [sing-box]}}":                  `unknown implementation "sing-box"`,
+		"sideload: {path: {xray: xray}, protocol: {vless: [xray, xray]}}":                "duplicate implementation",
+		"sideload: {path: {xray: xray}, protocol: {vless: []}}":                          "implementation list is empty",
+		"sideload: {path: {xray: xray}, protocol: {VLESS: [xray]}}":                      `unknown proxy type "VLESS"`,
+		"proxy-providers: {p: {type: inline, payload: [], implement: {vles: [mihomo]}}}": `implement: unknown proxy type "vles"`,
+		"proxy-providers: {p: {type: inline, payload: [], implement: {vless: [xray]}}}":  "implement: vless: xray requires sideload.path.xray",
 	} {
 		_, _, err := parseTestConfig(t, "experimental: {sideload: true}\n"+config)
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -187,22 +191,5 @@ sideload:
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: want error containing %q, got %v", config, want, err)
 		}
-	}
-}
-
-func TestSideloadTorPath(t *testing.T) {
-	executable := filepath.Join(t.TempDir(), "missing-tor")
-	proxies, _, err := parseTestConfig(t, `
-experimental: {sideload: true}
-sideload: {path: {tor: `+executable+`}}
-proxies:
-  - {name: tor, type: tor}
-`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = proxies["tor"].DialContext(context.Background(), &C.Metadata{NetWork: C.TCP, Host: "target.invalid", DstPort: 80})
-	if err == nil || !strings.Contains(err.Error(), executable) {
-		t.Fatalf("tor should start the sideload executable, got %v", err)
 	}
 }

@@ -134,6 +134,7 @@ type Experimental struct {
 
 // Sideload config; zero unless experimental.sideload is enabled.
 type Sideload struct {
+	Enabled         bool
 	XrayPath        string
 	TorPath         string
 	Implementations adapter.Implementations
@@ -143,6 +144,7 @@ type Sideload struct {
 // ProxyOptions passes the sideload settings to proxy parsers.
 func (s *Sideload) ProxyOptions() []adapter.ProxyOption {
 	return []adapter.ProxyOption{
+		adapter.WithSideload(s.Enabled),
 		adapter.WithXrayExecutable(s.XrayPath),
 		adapter.WithTorExecutable(s.TorPath),
 		adapter.WithImplementations(s.Implementations),
@@ -945,6 +947,7 @@ func parseSideload(cfg *RawConfig) (*Sideload, error) {
 		return nil, fmt.Errorf("sideload.protocol: %w", err)
 	}
 	return &Sideload{
+		Enabled:         true,
 		XrayPath:        raw.Path.Xray,
 		TorPath:         raw.Path.Tor,
 		Implementations: raw.Protocol,
@@ -998,7 +1001,7 @@ func parseProxies(cfg *RawConfig, sideload *Sideload) (proxies map[string]C.Prox
 	proxiesConfig := cfg.Proxy
 	groupsConfig := cfg.ProxyGroup
 	providersConfig := cfg.ProxyProvider
-	sideloadOptions := sideload.ProxyOptions()
+	proxyOptions := append(sideload.ProxyOptions(), adapter.WithTunnelForAPI(T.Tunnel))
 
 	var (
 		proxyList  []string
@@ -1016,7 +1019,7 @@ func parseProxies(cfg *RawConfig, sideload *Sideload) (proxies map[string]C.Prox
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, append(sideloadOptions, adapter.WithTunnelForAPI(T.Tunnel))...)
+		proxy, err := adapter.ParseProxy(mapping, proxyOptions...)
 		if err != nil {
 			name, _ := mapping["name"].(string)
 			if adapter.IsNativeXray(mapping) {
@@ -1037,7 +1040,7 @@ func parseProxies(cfg *RawConfig, sideload *Sideload) (proxies map[string]C.Prox
 	}
 
 	for idx, mapping := range sideload.XrayProxies {
-		proxy, err := adapter.ParseXrayOutbound(mapping, append(sideloadOptions, adapter.WithTunnelForAPI(T.Tunnel))...)
+		proxy, err := adapter.ParseXrayOutbound(mapping, proxyOptions...)
 		if err != nil {
 			if name, _ := mapping[adapter.NativeXrayKey(mapping, "tag")].(string); name != "" {
 				return nil, nil, fmt.Errorf("sideload.proxies.xray %q: %w", name, err)
@@ -1077,7 +1080,7 @@ func parseProxies(cfg *RawConfig, sideload *Sideload) (proxies map[string]C.Prox
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel, sideloadOptions...)
+		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel, sideload.ProxyOptions()...)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}
