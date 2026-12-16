@@ -141,7 +141,7 @@ func walkXray(value any, path string, visit func(map[string]any, string) error) 
 	return nil
 }
 
-func normalizeXray(obj map[string]any, path string, provider bool) error {
+func normalizeXray(obj map[string]any, path string) error {
 	keys := make([]string, 0, len(obj))
 	for key := range obj {
 		for _, prev := range keys {
@@ -155,7 +155,7 @@ func normalizeXray(obj map[string]any, path string, provider bool) error {
 		for _, canonical := range []string{
 			"tag", "protocol", "streamSettings", "sockopt", "xhttpSettings", "splithttpSettings",
 			"extra", "downloadSettings", "tlsSettings", "echSockopt", "dialerProxy", "proxySettings",
-			"targetStrategy", "mark", "interface", "tcpFastOpen", "tcpMptcp", "domainStrategy", "masterKeyLog",
+			"targetStrategy", "mark", "interface", "tcpFastOpen", "tcpMptcp", "domainStrategy",
 		} {
 			if strings.EqualFold(key, canonical) {
 				if key != canonical {
@@ -165,9 +165,6 @@ func normalizeXray(obj map[string]any, path string, provider bool) error {
 				}
 				break
 			}
-		}
-		if key == "masterKeyLog" && provider {
-			return fmt.Errorf("%s.masterKeyLog is not allowed in providers", path)
 		}
 		if file, ok := obj[key].(string); ok && file != "" && strings.HasSuffix(strings.ToLower(key), "file") {
 			// Xray resolves relative paths against its own cert location, not mihomo's.
@@ -226,7 +223,7 @@ func NewNativeXrayOutbound(executable string, basic BasicOption, mapping map[str
 	}
 	outbound := copyXrayValue(mapping).(map[string]any)
 	if err := walkXray(outbound, "outbound", func(obj map[string]any, path string) error {
-		return normalizeXray(obj, path, basic.ProviderName != "")
+		return normalizeXray(obj, path)
 	}); err != nil {
 		return nil, err
 	}

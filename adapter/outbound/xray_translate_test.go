@@ -135,18 +135,10 @@ func TestNativeXrayValidation(t *testing.T) {
 		{map[string]any{"DIALERPROXY": "other"}, "dialerProxy"},
 		{map[string]any{"certificateFile": "/dev/zero"}, "certificateFile"},
 		{map[string]any{"certificateFILE": large}, "certificateFILE"},
-		{map[string]any{"masterkeylog": "log"}, "masterKeyLog"},
 	} {
 		mapping := map[string]any{"tag": "native", "protocol": "vless", "settings": []any{tc.obj}}
-		if _, err := NewNativeXrayOutbound("xray", BasicOption{ProviderName: "test"}, mapping); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%v: %v", tc.obj, err)
-		}
-		if tc.want == "masterKeyLog" {
-			p, err := NewNativeXrayOutbound("xray", BasicOption{}, mapping)
-			if err != nil {
-				t.Fatal(err)
-			}
-			p.Close()
 		}
 	}
 }
