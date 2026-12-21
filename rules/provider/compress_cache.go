@@ -130,7 +130,7 @@ func geoIPHash(init func() error) (string, error) {
 
 func (s *CompressedSet) fingerprint() string {
 	h := sha256.New()
-	fmt.Fprintf(h, "compress-rules:mrs:v3:%t", geodata.GeodataMode())
+	fmt.Fprintf(h, "compress-rules:mrs:v4:%t:%t:%t:%t", geodata.GeodataMode(), s.expand.GeoSite, s.expand.GeoIP, s.expand.IPASN)
 	for _, line := range s.payload {
 		h.Write([]byte{0})
 		io.WriteString(h, strings.TrimSpace(line))

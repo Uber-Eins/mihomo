@@ -20,14 +20,22 @@ import (
 	"github.com/metacubex/mihomo/rules/logic"
 )
 
+type CompressExpand struct {
+	GeoSite bool `yaml:"geosite" json:"geosite"`
+	GeoIP   bool `yaml:"geoip" json:"geoip"`
+	IPASN   bool `yaml:"ip-asn" json:"ip-asn"`
+}
+
 type CompressConfig struct {
-	Path    string   `yaml:"path" json:"path"`
-	Format  string   `yaml:"format" json:"format"`
-	Payload []string `yaml:"payload" json:"payload"`
+	Expand  CompressExpand `yaml:"expand" json:"expand"`
+	Path    string         `yaml:"path" json:"path"`
+	Format  string         `yaml:"format" json:"format"`
+	Payload []string       `yaml:"payload" json:"payload"`
 }
 
 type CompressedSet struct {
 	name, dir  string
+	expand     CompressExpand
 	payload    []string
 	parse      common.ParseRuleFunc
 	current    atomic.Pointer[compressedMatcher]
@@ -56,7 +64,7 @@ func ParseCompressRules(config map[string]CompressConfig, providers map[string]P
 			return nil, C.Path.ErrNotSafePath(dir)
 		}
 		dirs[dir] = true
-		s := &CompressedSet{name: name, dir: dir, payload: cfg.Payload, parse: parse}
+		s := &CompressedSet{name: name, dir: dir, expand: cfg.Expand, payload: cfg.Payload, parse: parse}
 		sets[name] = s
 		for _, line := range cfg.Payload {
 			tp, value, target, params := common.ParseRulePayload(line, false)
@@ -168,12 +176,15 @@ func (m *compressedMatcher) release() {
 func (s *CompressedSet) parseFallback(tp, value, target string, params []string, sub map[string][]C.Rule) (C.Rule, error) {
 	switch tp {
 	case "GEOSITE":
+		if !s.expand.GeoSite {
+			break
+		}
 		if err := geodata.InitLocalGeoSite(); err != nil {
 			return nil, err
 		}
 		return common.NewUncachedGEOSITE(value)
 	case "GEOIP":
-		if geodata.GeodataMode() && !strings.EqualFold(value, "lan") {
+		if s.expand.GeoIP && geodata.GeodataMode() && !strings.EqualFold(value, "lan") {
 			if err := geodata.InitLocalGeoIP(); err != nil {
 				return nil, err
 			}

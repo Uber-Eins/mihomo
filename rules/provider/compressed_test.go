@@ -212,7 +212,7 @@ func TestCompressedSources(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, buf.Bytes(), 0644))
 		providers[name] = RP.NewRuleSetProvider(name, input.behavior, P.MrsRule, 0, resource.NewFileVehicle(path), nil, nil, rules.ParseRule)
 	}
-	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: []string{
+	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Expand: RP.CompressExpand{GeoSite: true}, Payload: []string{
 		"RULE-SET,classical", "RULE-SET,domains", "RULE-SET,ips", "GEOSITE,test", "IP-CIDR6,2001:db8::/32",
 	}}}, providers, rules.ParseRule)
 	require.NoError(t, err)
@@ -372,7 +372,7 @@ func TestCompressedFallback(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("source.test\n"), 0644))
 	p := RP.NewRuleSetProvider("list", P.Domain, P.TextRule, 0, resource.NewFileVehicle(path), nil, nil, rules.ParseRule)
 	providers := map[string]P.RuleProvider{"list": p}
-	cfg := map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Payload: []string{
+	cfg := map[string]RP.CompressConfig{"all": {Path: dir, Format: "mrs", Expand: RP.CompressExpand{GeoSite: true}, Payload: []string{
 		"RULE-SET,list", "DOMAIN,inline.test", "IP-CIDR,10.0.0.0/8", "GEOSITE,local@ads", "DOMAIN-KEYWORD,tracker",
 	}}}
 	var parses atomic.Int32
@@ -443,7 +443,7 @@ func TestCompressedGeoIP(t *testing.T) {
 	}
 	write(11)
 	sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"ip": {
-		Path: dir, Format: "mrs", Payload: []string{"GEOIP,XX,src", "GEOIP,private"},
+		Path: dir, Format: "mrs", Expand: RP.CompressExpand{GeoIP: true}, Payload: []string{"GEOIP,XX,src", "GEOIP,private"},
 	}}, nil, rules.ParseRule)
 	require.NoError(t, err)
 	ready := make(chan struct{}, 1)
@@ -476,6 +476,39 @@ func tinyMMDB(kind, record string) []byte {
 	return append(append(data, byte(0x40+len(kind))), kind...)
 }
 
+func TestCompressedExpand(t *testing.T) {
+	dir := compressHome(t)
+	defer geodata.ClearGeoSiteCache()
+	defer geodata.SetGeodataMode(geodata.GeodataMode())
+	geodata.SetGeodataMode(false)
+	data, err := proto.Marshal(&router.GeoSiteList{Entry: []*router.GeoSite{{
+		CountryCode: "TEST", Domain: []*router.Domain{{Type: router.Domain_Full, Value: "native.test"}},
+	}}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(C.Path.GeoSite(), data, 0644))
+	require.NoError(t, os.WriteFile(C.Path.MMDB(), tinyMMDB("GeoLite2-Country", "\xe1\x47country\xe1\x48iso_code\x42XX"), 0644))
+	require.NoError(t, os.WriteFile(C.Path.ASN(), tinyMMDB("GeoLite2-ASN", "\xe1\x58autonomous_system_number\xc1\x2a"), 0644))
+	cfg := RP.CompressConfig{Path: dir, Format: "mrs", Payload: []string{"GEOSITE,test", "GEOIP,XX", "IP-ASN,42"}}
+	check := func(want string) {
+		sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"test": cfg}, nil, rules.ParseRule)
+		require.NoError(t, err)
+		ready := make(chan struct{}, 1)
+		defer sets["test"].Start(nil, utils.NewCallback[P.RuleProvider](), func() { ready <- struct{}{} })()
+		waitForSwap(t, ready)
+		text, err := os.ReadFile(filepath.Join(dir, "classical.txt"))
+		require.NoError(t, err)
+		require.Equal(t, want, string(text))
+		require.True(t, sets["test"].Rule("DIRECT", false).MatchDomain("native.test"))
+	}
+	check("GEOSITE,test\nGEOIP,XX\nIP-ASN,42\n")
+	cfg.Expand.GeoSite = true
+	check("GEOIP,XX\nIP-ASN,42\n")
+	cfg.Expand.GeoIP = true
+	check("IP-ASN,42\n")
+	cfg.Expand.IPASN = true
+	check("")
+}
+
 func TestCompressedMMDB(t *testing.T) {
 	dir := compressHome(t)
 	for _, tc := range []struct{ kind, record string }{
@@ -500,7 +533,7 @@ func TestCompressedMMDB(t *testing.T) {
 			db := tinyMMDB(tc.kind, tc.record)
 			require.NoError(t, os.WriteFile(path, db, 0644))
 			sets, err := RP.ParseCompressRules(map[string]RP.CompressConfig{"test": {
-				Path: dir, Format: "mrs", Payload: payload,
+				Path: dir, Format: "mrs", Expand: RP.CompressExpand{GeoIP: true, IPASN: true}, Payload: payload,
 			}}, nil, rules.ParseRule)
 			require.NoError(t, err)
 			ready := make(chan struct{}, 1)

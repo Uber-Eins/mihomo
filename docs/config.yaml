@@ -2111,11 +2111,16 @@ compress-rules:
   all-ad:
     path: ./compress/all-ad # 缓存目录，每组规则使用独立目录
     format: mrs # 目前仅支持 mrs，无法合并的规则保留为 classical 文本
+    # 默认保留原生匹配，复用共享数据库；设为 true 才尝试展开并合并到 MRS
+    expand:
+      geosite: false
+      geoip: false
+      ip-asn: false
     payload:
       - RULE-SET,rule4
       - GEOSITE,Category-Ads-All
-      - GEOIP,CN # 展开为 IP 段，lan 和否定规则保留为 classical
-      - IP-ASN,13335 # 按 ASN 数据库展开为 IP 段
+      - GEOIP,CN # 启用展开时，lan 和否定规则仍保留为 classical
+      - IP-ASN,13335
       - DOMAIN-SUFFIX,a.com
       - IP-CIDR,10.0.0.0/8
 

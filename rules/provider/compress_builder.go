@@ -82,6 +82,9 @@ func (b *compressBuilder) add(line string, skipped *skippedLines) error {
 	}
 	switch tp {
 	case "GEOSITE":
+		if !b.set.expand.GeoSite {
+			break
+		}
 		if b.sources.GeoSite == "" {
 			hash, err := geoHash(geodata.InitGeoSite, C.Path.GeoSite)
 			if err != nil {
@@ -108,7 +111,7 @@ func (b *compressBuilder) add(line string, skipped *skippedLines) error {
 		return skipped.check(original, b.ips.AddIpCidrForString(value))
 	case "GEOIP":
 		code := strings.ToLower(value)
-		if code == "lan" {
+		if !b.set.expand.GeoIP || code == "lan" {
 			break
 		}
 		if b.codes == nil {
@@ -119,6 +122,9 @@ func (b *compressBuilder) add(line string, skipped *skippedLines) error {
 			return nil
 		}
 	case "IP-ASN":
+		if !b.set.expand.IPASN {
+			break
+		}
 		b.asns[value] = true
 		return nil
 	}
