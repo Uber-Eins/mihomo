@@ -12,8 +12,11 @@ import (
 type classicalStrategy struct {
 	rules                []C.Rule
 	domainRules, ipRules []C.Rule
+	sets                 []*RuleSet
 	count                int
 	parse                common.ParseRuleFunc
+	// Only inline providers may reference other rule sets; config checks those references.
+	allowRuleSet bool
 }
 
 func (c *classicalStrategy) Behavior() P.RuleBehavior {
@@ -41,6 +44,7 @@ func (c *classicalStrategy) Count() int {
 func (c *classicalStrategy) Reset() {
 	c.rules = nil
 	c.domainRules, c.ipRules = nil, nil
+	c.sets = nil
 	c.count = 0
 }
 
@@ -66,13 +70,22 @@ func (c *classicalStrategy) appendRule(r C.Rule) {
 		c.domainRules = append(c.domainRules, r)
 	case C.GEOIP, C.IPASN, C.IPSuffix, C.IPCIDR:
 		c.ipRules = append(c.ipRules, r)
+	case C.RuleSet:
+		if rs, ok := r.(*RuleSet); ok {
+			c.sets = append(c.sets, rs)
+		}
 	}
 }
 
 func (c *classicalStrategy) payloadToRule(rule string) (C.Rule, error) {
 	tp, payload, target, params := common.ParseRulePayload(rule, false)
 	switch tp {
-	case "MATCH", "RULE-SET", "SUB-RULE":
+	case "RULE-SET":
+		if c.allowRuleSet {
+			break
+		}
+		fallthrough
+	case "MATCH", "SUB-RULE":
 		return nil, fmt.Errorf("unsupported rule type on classical rule-set: %s", tp)
 	}
 	return c.parse(tp, payload, target, params, nil)

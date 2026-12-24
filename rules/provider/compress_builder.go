@@ -292,6 +292,13 @@ func (b *compressBuilder) provider(name string) error {
 		case P.IPCIDR:
 			err = skipped.check(line, b.ips.AddIpCidrForString(line))
 		case P.Classical:
+			if tp, value, _, params := common.ParseRulePayload(line, false); tp == "RULE-SET" && source.ruleSet {
+				if _, drop := common.ParseParams(params); drop {
+					b.sources.DroppedParams = true
+				}
+				err = b.provider(value)
+				return
+			}
 			err = b.add(line, &skipped)
 		}
 	})

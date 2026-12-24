@@ -95,6 +95,7 @@ func InitRuleProvider(p P.RuleProvider, parse common.ParseRuleFunc) {
 	s := newStrategy(p.Behavior(), parse)
 	switch p := p.(type) {
 	case *InlineProvider:
+		allowRuleSet(s)
 		s = rulesParseInline(p.payload, s)
 	case *RuleSetProvider:
 		if payload := p.fallback.Load(); payload != nil {
@@ -230,6 +231,12 @@ func newStrategy(behavior P.RuleBehavior, parse common.ParseRuleFunc) ruleStrate
 		return strategy
 	default:
 		return nil
+	}
+}
+
+func allowRuleSet(s ruleStrategy) {
+	if c, ok := s.(*classicalStrategy); ok {
+		c.allowRuleSet = true
 	}
 }
 

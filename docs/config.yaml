@@ -2103,6 +2103,14 @@ rule-providers:
       - '.blogger.com'
       - '*.*.microsoft.com'
       - 'books.itunes.apple.com'
+  rule5:
+    # 仅 inline 的 classical 可以用 RULE-SET 引用其他 rule-provider（支持 no-resolve 等参数），循环引用会在加载配置时报错
+    type: inline
+    behavior: classical
+    payload:
+      - RULE-SET,rule3
+      - RULE-SET,rule4,no-resolve
+      - DOMAIN-KEYWORD,tracker
 
 # 仅用于合并的 rule-provider 只更新文件，不常驻加载匹配器；其他位置也引用时会警告并保留匹配器
 # 无有效缓存时先按原规则逐条匹配，后台合并完成后切换；更新期间继续使用上次结果

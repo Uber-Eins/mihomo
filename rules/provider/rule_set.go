@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"fmt"
 	"net/netip"
+	"strings"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -53,10 +55,19 @@ func (rs *RuleSet) matchPart(md *C.Metadata, domain bool) bool {
 		return false
 	}
 	if c, ok := p.Strategy().(*classicalStrategy); ok {
+		rules := c.ipRules
 		if domain {
-			return matchRules(c.domainRules, md, C.RuleMatchHelper{})
+			rules = c.domainRules
 		}
-		return matchRules(c.ipRules, md, C.RuleMatchHelper{})
+		if matchRules(rules, md, C.RuleMatchHelper{}) {
+			return true
+		}
+		for _, rs := range c.sets {
+			if rs.matchPart(md, domain) {
+				return true
+			}
+		}
+		return false
 	}
 	return p.Match(md, C.RuleMatchHelper{})
 }
@@ -130,3 +141,78 @@ func NewRuleSet(ruleProviderName string, adapter string, isSrc bool, noResolveIP
 
 var _ C.Rule = (*RuleSet)(nil)
 var _ C.ProtocolRequirement = (*RuleSet)(nil)
+
+func inlineRuleSetRefs(p P.RuleProvider) []string {
+	ip, ok := p.(*InlineProvider)
+	if !ok || ip.Behavior() != P.Classical {
+		return nil
+	}
+	var refs []string
+	for _, line := range ip.payload {
+		if tp, name, _, _ := common.ParseRulePayload(line, false); tp == "RULE-SET" {
+			refs = append(refs, name)
+		}
+	}
+	return refs
+}
+
+// UseInlineRuleSets validates RULE-SET references in inline classical providers
+// and keeps the matchers of the providers they reference.
+func UseInlineRuleSets(providers map[string]P.RuleProvider) error {
+	const (
+		visiting = 1
+		done     = 2
+	)
+	state := make(map[string]int)
+	var path []string
+	var visit func(name string) error
+	visit = func(name string) error {
+		switch state[name] {
+		case done:
+			return nil
+		case visiting:
+			for i, n := range path {
+				if n == name {
+					return fmt.Errorf("rule-providers: circular references [%s->%s]", strings.Join(path[i:], "->"), name)
+				}
+			}
+		}
+		state[name] = visiting
+		path = append(path, name)
+		for _, ref := range inlineRuleSetRefs(providers[name]) {
+			if providers[ref] == nil {
+				return fmt.Errorf("rule-providers[%s]: rule set [%s] not found", name, ref)
+			}
+			if err := visit(ref); err != nil {
+				return err
+			}
+		}
+		path = path[:len(path)-1]
+		state[name] = done
+		return nil
+	}
+	for name := range providers {
+		if err := visit(name); err != nil {
+			return err
+		}
+	}
+
+	used := make(map[string]bool)
+	var use func(name string)
+	use = func(name string) {
+		if used[name] {
+			return
+		}
+		used[name] = true
+		for _, ref := range inlineRuleSetRefs(providers[name]) {
+			UseRuleProvider(providers[ref], "rule-providers["+name+"]")
+			use(ref)
+		}
+	}
+	for name, p := range providers {
+		if !providerBase(p).compressOnly.Load() {
+			use(name)
+		}
+	}
+	return nil
+}

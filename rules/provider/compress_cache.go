@@ -45,12 +45,13 @@ type compressSource struct {
 	format   P.RuleFormat
 	data     []byte
 	inline   []string
+	ruleSet  bool // payload may reference other rule sets
 }
 
 func readSource(provider P.RuleProvider) (compressSource, error) {
 	switch p := provider.(type) {
 	case *InlineProvider:
-		return compressSource{behavior: p.Behavior(), inline: p.payload}, nil
+		return compressSource{behavior: p.Behavior(), inline: p.payload, ruleSet: true}, nil
 	case *RuleSetProvider:
 		data, err := os.ReadFile(p.Vehicle().Path())
 		if fallback := p.fallback.Load(); os.IsNotExist(err) && fallback != nil {
@@ -76,6 +77,9 @@ func (s compressSource) each(insert func(string)) error {
 
 func (s compressSource) matcher(parse common.ParseRuleFunc, quiet bool) (ruleStrategy, error) {
 	strategy := newStrategy(s.behavior, parse)
+	if s.ruleSet {
+		allowRuleSet(strategy)
+	}
 	strategy.Reset()
 	if s.format == P.MrsRule {
 		return rulesMrsParse(s.data, strategy)

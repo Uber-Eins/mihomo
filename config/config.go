@@ -836,6 +836,9 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 			RP.UseRuleProvider(p, "tun.route-exclude-address-set")
 		}
 	}
+	if err = RP.UseInlineRuleSets(ruleProviders); err != nil {
+		return nil, err
+	}
 	for _, p := range ruleProviders {
 		RP.InitRuleProvider(p, R.ParseRule)
 	}
