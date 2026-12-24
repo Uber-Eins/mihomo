@@ -337,6 +337,13 @@ func parseMihomoProxy(proxyType string, mapping map[string]any, basicOption outb
 			break
 		}
 		proxy, err = outbound.NewTrustTunnel(*trustTunnelOption)
+	case "naive":
+		naiveOption := &outbound.NaiveOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, naiveOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewNaive(*naiveOption)
 	case "openvpn":
 		openVPNOption := &outbound.OpenVPNOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, openVPNOption)
